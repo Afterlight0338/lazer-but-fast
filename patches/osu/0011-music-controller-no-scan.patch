@@ -1,0 +1,44 @@
+From 2dba7f2888c385ce583dd570123b6a1ab6e7257a Mon Sep 17 00:00:00 2001
+From: shavitush <3672466+shavitush@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 01:17:02 +0200
+Subject: [PATCH] MusicController: avoid scanning Realm beatmap sets for
+ fallback track direction
+
+---
+ osu.Game/Overlays/MusicController.cs | 19 +++----------------
+ 1 file changed, 3 insertions(+), 16 deletions(-)
+
+diff --git a/osu.Game/Overlays/MusicController.cs b/osu.Game/Overlays/MusicController.cs
+index 9c67122920..a74c7d07e1 100644
+--- a/osu.Game/Overlays/MusicController.cs
++++ b/osu.Game/Overlays/MusicController.cs
+@@ -478,23 +478,10 @@ private void changeBeatmap(WorkingBeatmap newWorking)
+ 
+             bool audioEquals = newWorking.BeatmapInfo?.AudioEquals(current?.BeatmapInfo) == true;
+ 
+-            if (current != null)
++            if (current != null && !audioEquals)
+             {
+-                if (audioEquals)
+-                    direction = TrackChangeDirection.None;
+-                else if (queuedDirection.HasValue)
+-                {
+-                    direction = queuedDirection.Value;
+-                    queuedDirection = null;
+-                }
+-                else
+-                {
+-                    // figure out the best direction based on order in playlist.
+-                    int last = getBeatmapSets(allowProtectedTracks: false).TakeWhile(b => !b.Value.Equals(current.BeatmapSetInfo)).Count();
+-                    int next = getBeatmapSets(allowProtectedTracks: false).TakeWhile(b => !b.Value.Equals(newWorking.BeatmapSetInfo)).Count();
+-
+-                    direction = last > next ? TrackChangeDirection.Prev : TrackChangeDirection.Next;
+-                }
++                direction = queuedDirection ?? TrackChangeDirection.Next;
++                queuedDirection = null;
+             }
+ 
+             current = newWorking;
+-- 
+2.56.1
+

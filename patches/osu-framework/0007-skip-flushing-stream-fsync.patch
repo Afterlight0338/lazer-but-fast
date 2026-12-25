@@ -1,0 +1,38 @@
+From 4de8807dac3a6bfb14adb57bdb404df611863fe0 Mon Sep 17 00:00:00 2001
+From: shavitush <3672466+shavitush@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 03:20:47 +0200
+Subject: [PATCH] FlushingStream: add toggle to skip synchronous
+ FlushFileBuffers on Windows
+
+---
+ osu.Framework/Platform/FlushingStream.cs | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/osu.Framework/Platform/FlushingStream.cs b/osu.Framework/Platform/FlushingStream.cs
+index e6609f6d2..d61d59c7a 100644
+--- a/osu.Framework/Platform/FlushingStream.cs
++++ b/osu.Framework/Platform/FlushingStream.cs
+@@ -14,6 +14,11 @@ namespace osu.Framework.Platform
+     /// </remarks>
+     public class FlushingStream : FileStream
+     {
++        /// <summary>
++        /// When enabled, skips the synchronous OS disk flush barrier on disposal.
++        /// </summary>
++        public static volatile bool SkipDiskFlush;
++
+         public FlushingStream(string path, FileMode mode, FileAccess access)
+             : base(path, mode, access)
+         {
+@@ -30,7 +35,7 @@ protected override void Dispose(bool disposing)
+ 
+                 try
+                 {
+-                    Flush(true);
++                    Flush(!SkipDiskFlush);
+                 }
+                 catch
+                 {
+-- 
+2.56.1
+

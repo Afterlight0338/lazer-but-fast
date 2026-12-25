@@ -1,0 +1,103 @@
+From d5a968d61616d3666a6239d37d2c65c036fd412d Mon Sep 17 00:00:00 2001
+From: shavitush <3672466+shavitush@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 01:17:02 +0200
+Subject: [PATCH] WorkingBeatmap: avoid blocking update thread in
+ PrepareTrackForPreview
+
+---
+ osu.Game/Beatmaps/WorkingBeatmap.cs | 52 ++++++++++++++++++++++++-----
+ 1 file changed, 43 insertions(+), 9 deletions(-)
+
+diff --git a/osu.Game/Beatmaps/WorkingBeatmap.cs b/osu.Game/Beatmaps/WorkingBeatmap.cs
+index 21fbbf5904..90cf1ac1c8 100644
+--- a/osu.Game/Beatmaps/WorkingBeatmap.cs
++++ b/osu.Game/Beatmaps/WorkingBeatmap.cs
+@@ -47,6 +47,8 @@ public abstract class WorkingBeatmap : IWorkingBeatmap
+         private readonly Lazy<ISkin> skin;
+ 
+         private Track track; // track is not Lazy as we allow transferring and loading multiple times.
++        private Track previewPrepareTrack;
++        private Task previewPrepareTask;
+         private Waveform waveform; // waveform is also not Lazy as the track may change.
+ 
+         protected WorkingBeatmap(BeatmapInfo beatmapInfo, AudioManager audioManager)
+@@ -112,6 +114,8 @@ public void CancelAsyncLoad()
+         public Track LoadTrack()
+         {
+             track = GetBeatmapTrack() ?? GetVirtualTrack(1000);
++            previewPrepareTrack = null;
++            previewPrepareTask = null;
+ 
+             // the track may have changed, recycle the current waveform.
+             waveform?.Dispose();
+@@ -122,21 +126,49 @@ public Track LoadTrack()
+ 
+         public void PrepareTrackForPreview(bool looping, double? offsetFromPreviewPoint = null)
+         {
+-            Track.Looping = looping;
+-            Track.RestartPoint = Metadata.PreviewTime;
++            var targetTrack = Track;
++            double offset = offsetFromPreviewPoint ?? -MusicController.DELAY_BEFORE_FADE;
+ 
+-            if (!Track.IsLoaded)
++            targetTrack.Looping = looping;
++
++            if (targetTrack.IsLoaded)
+             {
+-                // force length to be populated (https://github.com/ppy/osu-framework/issues/4202)
+-                Track.Seek(Track.CurrentTime);
++                previewPrepareTrack = null;
++                previewPrepareTask = null;
++                applyPreviewRestartPoint(targetTrack, offset);
++                return;
+             }
+ 
+-            if (Track.RestartPoint < 0 || Track.RestartPoint > Track.Length)
+-                Track.RestartPoint = 0.4f * Track.Length;
++            if (Metadata.PreviewTime >= 0)
++                targetTrack.RestartPoint = Math.Max(0, Metadata.PreviewTime + offset);
++
++            // Avoid blocking the update thread waiting on BASS stream prescan (https://github.com/ppy/osu-framework/issues/4202).
++            // Queue a single no-op seek per unloaded track so the continuation runs inline on the audio thread
++            // right after Length is populated and before any subsequently enqueued RestartAsync().
++            Task antecedent = ReferenceEquals(previewPrepareTrack, targetTrack) && previewPrepareTask != null
++                ? previewPrepareTask
++                : targetTrack.SeekAsync(targetTrack.CurrentTime);
++
++            previewPrepareTrack = targetTrack;
++            previewPrepareTask = antecedent.ContinueWith(
++                t =>
++                {
++                    if (t.IsCompletedSuccessfully && !targetTrack.IsDisposed)
++                        applyPreviewRestartPoint(targetTrack, offset);
++                },
++                CancellationToken.None,
++                TaskContinuationOptions.ExecuteSynchronously,
++                TaskScheduler.Default);
++        }
++
++        private void applyPreviewRestartPoint(Track targetTrack, double offset)
++        {
++            double restartPoint = Metadata.PreviewTime;
+ 
+-            offsetFromPreviewPoint ??= -MusicController.DELAY_BEFORE_FADE;
++            if (restartPoint < 0 || restartPoint > targetTrack.Length)
++                restartPoint = 0.4f * targetTrack.Length;
+ 
+-            Track.RestartPoint = Math.Clamp(Track.RestartPoint + offsetFromPreviewPoint.Value, 0, Track.Length);
++            targetTrack.RestartPoint = Math.Clamp(restartPoint + offset, 0, targetTrack.Length);
+         }
+ 
+         /// <summary>
+@@ -151,6 +183,8 @@ public virtual bool TryTransferTrack([NotNull] WorkingBeatmap target)
+                 return false;
+ 
+             target.track = Track;
++            target.previewPrepareTrack = previewPrepareTrack;
++            target.previewPrepareTask = previewPrepareTask;
+             return true;
+         }
+ 
+-- 
+2.56.1
+
