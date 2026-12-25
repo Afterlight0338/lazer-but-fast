@@ -1,0 +1,1346 @@
+From 67a0e94a3320b7e54233992b2e48343766d6d9ea Mon Sep 17 00:00:00 2001
+From: shavitush <3672466+shavitush@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 16:12:58 +0200
+Subject: [PATCH] Playfield: centralize one-shot hit samples and cull
+ off-screen slider ticks
+
+- Add PlayfieldHitSamplePlayer to play one-shot hit object samples at the
+  playfield level, removing per-object PausableSkinnableSound subtrees
+  while preserving mixer routing, pause suppression, skin reloads,
+  positional balance, frequency overrides, and GameplayState sample
+  notifications.
+- Add SliderTickContainer to cull off-screen DrawableSliderTick visuals
+  and defer their skin drawable creation and state transforms until they
+  intersect the viewport, while judging all ticks in chronological order
+  via an O(1) cursor.
+- Cull off-screen osu! judgement visuals after HitPolicy.HandleHit,
+  attach and detach above-hit-object judgement proxies dynamically,
+  replace linear judgement lookup in JudgementContainer with a
+  dictionary, prune input propagation on ticks and judgements, and size
+  slider pools by peak concurrent overlap.
+- Skip empty BeginAbsoluteSequence calls on slider break in FollowCircle
+  for Argon and Default skins.
+---
+ .../Objects/Drawables/DrawableBanana.cs       |   6 +-
+ .../Objects/Drawables/DrawableOsuJudgement.cs |   4 +
+ .../Objects/Drawables/DrawableSlider.cs       |   9 +-
+ .../Objects/Drawables/DrawableSliderTick.cs   | 124 +++++++++-
+ .../Objects/Drawables/SliderTickContainer.cs  | 230 ++++++++++++++++++
+ .../Skinning/Argon/ArgonFollowCircle.cs       |   2 +
+ .../Skinning/Default/DefaultFollowCircle.cs   |   2 +
+ .../Skinning/FollowCircle.cs                  |   5 +
+ osu.Game.Rulesets.Osu/UI/OsuPlayfield.cs      | 129 ++++++++--
+ .../Editing/TestSceneEditorSamplePlayback.cs  |  12 +-
+ .../Rulesets/Judgements/DrawableJudgement.cs  |  11 +
+ .../Objects/Drawables/DrawableHitObject.cs    |  74 ++++--
+ osu.Game/Rulesets/UI/JudgementContainer.cs    |  48 +++-
+ osu.Game/Rulesets/UI/Playfield.cs             |  12 +-
+ .../Rulesets/UI/PlayfieldHitSamplePlayer.cs   | 226 +++++++++++++++++
+ 15 files changed, 828 insertions(+), 66 deletions(-)
+ create mode 100644 osu.Game.Rulesets.Osu/Objects/Drawables/SliderTickContainer.cs
+ create mode 100644 osu.Game/Rulesets/UI/PlayfieldHitSamplePlayer.cs
+
+diff --git a/osu.Game.Rulesets.Catch/Objects/Drawables/DrawableBanana.cs b/osu.Game.Rulesets.Catch/Objects/Drawables/DrawableBanana.cs
+index 157fda8f49..67718d4b9b 100644
+--- a/osu.Game.Rulesets.Catch/Objects/Drawables/DrawableBanana.cs
++++ b/osu.Game.Rulesets.Catch/Objects/Drawables/DrawableBanana.cs
+@@ -75,10 +75,6 @@ protected override void Update()
+             ScalingContainer.Rotation = (float)Interpolation.Lerp(startAngle, endAngle, preemptProgress);
+         }
+ 
+-        public override void PlaySamples()
+-        {
+-            base.PlaySamples();
+-            Samples?.Frequency.Value = 0.77f + ((Banana)HitObject).BananaIndex * 0.006f;
+-        }
++        protected override double SamplePlaybackFrequency => 0.77f + ((Banana)HitObject).BananaIndex * 0.006f;
+     }
+ }
+diff --git a/osu.Game.Rulesets.Osu/Objects/Drawables/DrawableOsuJudgement.cs b/osu.Game.Rulesets.Osu/Objects/Drawables/DrawableOsuJudgement.cs
+index 0f7812d91a..a26247fec6 100644
+--- a/osu.Game.Rulesets.Osu/Objects/Drawables/DrawableOsuJudgement.cs
++++ b/osu.Game.Rulesets.Osu/Objects/Drawables/DrawableOsuJudgement.cs
+@@ -51,6 +51,10 @@ public override void Apply(JudgementResult result, DrawableHitObject? judgedObje
+                     screenSpacePosition = slider.TailCircle.ToScreenSpace(slider.TailCircle.OriginPosition);
+                     break;
+ 
++                case DrawableSliderTick tick:
++                    screenSpacePosition = tick.GetScreenSpacePosition();
++                    break;
++
+                 default:
+                     screenSpacePosition = osuObject.ToScreenSpace(osuObject.OriginPosition);
+                     break;
+diff --git a/osu.Game.Rulesets.Osu/Objects/Drawables/DrawableSlider.cs b/osu.Game.Rulesets.Osu/Objects/Drawables/DrawableSlider.cs
+index b39a2073f3..de80feb775 100644
+--- a/osu.Game.Rulesets.Osu/Objects/Drawables/DrawableSlider.cs
++++ b/osu.Game.Rulesets.Osu/Objects/Drawables/DrawableSlider.cs
+@@ -67,7 +67,7 @@ public partial class DrawableSlider : DrawableOsuHitObject
+ 
+         private Container<DrawableSliderHead> headContainer;
+         private Container<DrawableSliderTail> tailContainer;
+-        private Container<DrawableSliderTick> tickContainer;
++        private SliderTickContainer tickContainer;
+         private Container<DrawableSliderRepeat> repeatContainer;
+         private PausableSkinnableSound slidingSample;
+ 
+@@ -109,7 +109,7 @@ private void load()
+                         Body = new SkinnableDrawable(new OsuSkinComponentLookup(OsuSkinComponents.SliderBody), _ => new DefaultSliderBody(), confineMode: ConfineMode.NoScaling),
+                         // proxied here so that the tail is drawn under repeats/ticks - legacy skins rely on this
+                         tailContainer.CreateProxy(),
+-                        tickContainer = new Container<DrawableSliderTick> { RelativeSizeAxes = Axes.Both },
++                        tickContainer = new SliderTickContainer(this),
+                         repeatContainer = new Container<DrawableSliderRepeat> { RelativeSizeAxes = Axes.Both },
+                         // actual tail container is placed here to ensure that tail hitobjects are processed after ticks/repeats.
+                         // this is required for the correct operation of Score V2.
+@@ -160,11 +160,12 @@ protected override void OnFree()
+             slidingSample?.ClearSamples();
+         }
+ 
++        public override IEnumerable<HitSampleInfo> GetSamples() => HitObject.TailSamples;
++
+         protected override void LoadSamples()
+         {
+-            // Note: base.LoadSamples() isn't called since the slider plays the tail's hitsounds for the time being.
++            // Note: base.LoadSamples() isn't called since the slider plays the tail's hitsounds via GetSamples().
+ 
+-            Samples.Samples = HitObject.TailSamples.Cast<ISampleInfo>().ToArray();
+             slidingSample.Samples = HitObject.CreateSlidingSamples().Cast<ISampleInfo>().ToArray();
+         }
+ 
+diff --git a/osu.Game.Rulesets.Osu/Objects/Drawables/DrawableSliderTick.cs b/osu.Game.Rulesets.Osu/Objects/Drawables/DrawableSliderTick.cs
+index 73c061afbd..d93d8cbd3d 100644
+--- a/osu.Game.Rulesets.Osu/Objects/Drawables/DrawableSliderTick.cs
++++ b/osu.Game.Rulesets.Osu/Objects/Drawables/DrawableSliderTick.cs
+@@ -20,9 +20,36 @@ public partial class DrawableSliderTick : DrawableOsuHitObject
+ 
+         public const float DEFAULT_TICK_SIZE = 16;
+ 
++        public override bool HandlePositionalInput => false;
++        public override bool PropagatePositionalInputSubTree => false;
++        public override bool PropagateNonPositionalInputSubTree => false;
++
+         protected DrawableSlider DrawableSlider => (DrawableSlider)ParentHitObject;
+ 
++        protected override float SamplePlaybackPosition
++        {
++            get
++            {
++                if (DrawableSlider == null)
++                    return base.SamplePlaybackPosition;
++
++                var playfieldRect = DrawableSlider.Parent?.ScreenSpaceDrawQuad.AABBFloat ?? default;
++                if (playfieldRect.Width <= 0)
++                    return base.SamplePlaybackPosition;
++
++                return (GetScreenSpacePosition().X - playfieldRect.X) / playfieldRect.Width;
++            }
++        }
++
++        internal Vector2 BasePosition { get; private set; }
++
++        internal SliderTickContainer TickContainer { get; set; }
++
+         private SkinnableDrawable scaleContainer;
++        private bool visualsSuspended;
++        private bool visualTransformsDirty;
++
++        protected override bool DeferStateTransforms => visualsSuspended;
+ 
+         public DrawableSliderTick()
+             : base(null)
+@@ -40,6 +67,66 @@ private void load()
+             Size = OsuHitObject.OBJECT_DIMENSIONS;
+             Origin = Anchor.Centre;
+ 
++            // Pooled ticks defer visual construction and transforms until SliderTickContainer sees them near the viewport.
++            if (IsInPool)
++                visualsSuspended = true;
++            else
++                ensureVisualLoaded();
++
++            ScaleBindable.BindValueChanged(scale =>
++            {
++                if (scaleContainer != null)
++                    scaleContainer.Scale = new Vector2(scale.NewValue);
++            });
++
++            PositionBindable.BindValueChanged(_ => updateBasePosition());
++        }
++
++        private void updateBasePosition()
++        {
++            if (HitObject == null)
++                return;
++
++            Vector2 newBase = DrawableSlider != null
++                ? HitObject.Position - DrawableSlider.HitObject.Position
++                : HitObject.Position;
++
++            if (BasePosition == newBase && Position == newBase)
++                return;
++
++            BasePosition = newBase;
++            Position = newBase;
++            TickContainer?.InvalidateVisibilityCache();
++        }
++
++        internal Vector2 GetScreenSpacePosition() => DrawableSlider != null
++            ? DrawableSlider.ToScreenSpace(DrawableSlider.OriginPosition + BasePosition)
++            : ToScreenSpace(OriginPosition);
++
++        internal void ActivateVisual()
++        {
++            if (!visualsSuspended && scaleContainer != null)
++                return;
++
++            visualsSuspended = false;
++            ensureVisualLoaded();
++
++            if (IsLoaded && visualTransformsDirty)
++            {
++                visualTransformsDirty = false;
++                RefreshStateTransforms();
++            }
++        }
++
++        internal void DeactivateVisual() => visualsSuspended = true;
++
++        internal void UpdateManagedResult() => UpdateResult(false);
++
++        private void ensureVisualLoaded()
++        {
++            if (scaleContainer != null)
++                return;
++
+             AddInternal(scaleContainer = new SkinnableDrawable(new OsuSkinComponentLookup(OsuSkinComponents.SliderScorePoint), _ => new CircularContainer
+             {
+                 Masking = true,
+@@ -57,22 +144,53 @@ private void load()
+             {
+                 Anchor = Anchor.Centre,
+                 Origin = Anchor.Centre,
++                Scale = new Vector2(ScaleBindable.Value),
+             });
+-
+-            ScaleBindable.BindValueChanged(scale => scaleContainer.Scale = new Vector2(scale.NewValue));
+         }
+ 
+         protected override void OnApply()
+         {
+             base.OnApply();
+ 
+-            Position = HitObject.Position - DrawableSlider.HitObject.Position;
++            updateBasePosition();
++            visualTransformsDirty = false;
++            visualsSuspended = IsInPool;
++        }
++
++        protected override void OnFree()
++        {
++            base.OnFree();
++
++            TickContainer = null;
++            visualTransformsDirty = false;
++            visualsSuspended = IsInPool;
++        }
++
++        protected override void UpdateAfterChildren()
++        {
++            if (TickContainer == null)
++                base.UpdateAfterChildren();
+         }
+ 
+         protected override void CheckForResult(bool userTriggered, double timeOffset) => DrawableSlider.SliderInputManager.TryJudgeNestedObject(this, timeOffset);
+ 
++        protected override void UpdateDeferredState(ArmedState state)
++        {
++            visualTransformsDirty = true;
++
++            switch (state)
++            {
++                case ArmedState.Hit:
++                case ArmedState.Miss:
++                    LifetimeEnd = HitStateUpdateTime + ANIM_DURATION;
++                    break;
++            }
++        }
++
+         protected override void UpdateInitialTransforms()
+         {
++            visualTransformsDirty = false;
++
+             this.FadeOut().FadeIn(ANIM_DURATION);
+             this.ScaleTo(0.5f).ScaleTo(1f, ANIM_DURATION * 4, Easing.OutElasticHalf);
+         }
+diff --git a/osu.Game.Rulesets.Osu/Objects/Drawables/SliderTickContainer.cs b/osu.Game.Rulesets.Osu/Objects/Drawables/SliderTickContainer.cs
+new file mode 100644
+index 0000000000..90fecc31f8
+--- /dev/null
++++ b/osu.Game.Rulesets.Osu/Objects/Drawables/SliderTickContainer.cs
+@@ -0,0 +1,230 @@
++// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
++// See the LICENCE file in the repository root for full licence text.
++
++using System;
++using System.Collections.Generic;
++using osu.Framework.Graphics;
++using osu.Framework.Graphics.Containers;
++using osu.Framework.Graphics.Primitives;
++using osu.Game.Screens.Play;
++using osuTK;
++
++namespace osu.Game.Rulesets.Osu.Objects.Drawables
++{
++    /// <summary>
++    /// Manages <see cref="DrawableSliderTick"/> children for a <see cref="DrawableSlider"/>,
++    /// keeping off-screen ticks out of the active visual tree while judging all ticks in chronological order.
++    /// </summary>
++    internal partial class SliderTickContainer : Container<DrawableSliderTick>
++    {
++        private readonly DrawableSlider slider;
++        private readonly List<DrawableSliderTick> ticks = new List<DrawableSliderTick>();
++        private readonly List<DrawableSliderTick> potentiallyVisibleTicks = new List<DrawableSliderTick>();
++
++        private bool visibilityCacheValid;
++        private float cachedMinX;
++        private float cachedMaxX;
++        private float cachedMinY;
++        private float cachedMaxY;
++
++        private int nextUnjudgedIndex;
++        private double lastJudgeTime = double.NegativeInfinity;
++
++        public override bool PropagatePositionalInputSubTree => false;
++        public override bool PropagateNonPositionalInputSubTree => false;
++        protected override bool RequiresChildrenUpdate => true;
++
++        public SliderTickContainer(DrawableSlider slider)
++        {
++            this.slider = slider;
++            RelativeSizeAxes = Axes.Both;
++            AlwaysPresent = true;
++        }
++
++        internal void InvalidateVisibilityCache() => visibilityCacheValid = false;
++
++        public override void Add(DrawableSliderTick drawable)
++        {
++            drawable.TickContainer = this;
++            ticks.Add(drawable);
++            visibilityCacheValid = false;
++            base.Add(drawable);
++        }
++
++        public override bool Remove(DrawableSliderTick drawable, bool disposeImmediately)
++        {
++            drawable.TickContainer = null;
++            ticks.Remove(drawable);
++            potentiallyVisibleTicks.Remove(drawable);
++            visibilityCacheValid = false;
++            nextUnjudgedIndex = 0;
++            return base.Remove(drawable, disposeImmediately);
++        }
++
++        public override void Clear(bool disposeChildren)
++        {
++            for (int i = 0; i < ticks.Count; i++)
++                ticks[i].TickContainer = null;
++
++            ticks.Clear();
++            potentiallyVisibleTicks.Clear();
++            visibilityCacheValid = false;
++            nextUnjudgedIndex = 0;
++            lastJudgeTime = double.NegativeInfinity;
++
++            base.Clear(disposeChildren);
++        }
++
++        protected override bool CheckChildrenLife()
++        {
++            int count = ticks.Count;
++            if (count == 0)
++                return false;
++
++            if (!tryGetLocalViewportBounds(out float minX, out float maxX, out float minY, out float maxY))
++            {
++                visibilityCacheValid = false;
++
++                for (int i = 0; i < count; i++)
++                    ticks[i].ActivateVisual();
++
++                return base.CheckChildrenLife();
++            }
++
++            bool anyAliveChanged = false;
++
++            if (!visibilityCacheValid || minX != cachedMinX || maxX != cachedMaxX || minY != cachedMinY || maxY != cachedMaxY)
++            {
++                cachedMinX = minX;
++                cachedMaxX = maxX;
++                cachedMinY = minY;
++                cachedMaxY = maxY;
++                visibilityCacheValid = true;
++
++                potentiallyVisibleTicks.Clear();
++
++                for (int i = 0; i < count; i++)
++                {
++                    DrawableSliderTick tick = ticks[i];
++                    Vector2 pos = tick.BasePosition;
++
++                    if (pos.X >= minX && pos.X <= maxX && pos.Y >= minY && pos.Y <= maxY)
++                    {
++                        potentiallyVisibleTicks.Add(tick);
++                    }
++                    else if (tick.IsAlive)
++                    {
++                        MakeChildDead(tick);
++                        tick.DeactivateVisual();
++                        anyAliveChanged = true;
++                    }
++                }
++            }
++
++            double currentTime = Time.Current;
++
++            for (int i = 0; i < potentiallyVisibleTicks.Count; i++)
++            {
++                DrawableSliderTick tick = potentiallyVisibleTicks[i];
++                bool shouldBeAlive = tick.LifetimeStart <= currentTime && currentTime < tick.LifetimeEnd;
++
++                if (shouldBeAlive)
++                {
++                    if (!tick.IsAlive)
++                    {
++                        if (tick.LoadState < LoadState.Ready)
++                            LoadComponent(tick);
++
++                        tick.ActivateVisual();
++                        MakeChildAlive(tick);
++                        anyAliveChanged = true;
++                    }
++                }
++                else if (tick.IsAlive)
++                {
++                    MakeChildDead(tick);
++                    tick.DeactivateVisual();
++                    anyAliveChanged = true;
++                }
++            }
++
++            return anyAliveChanged;
++        }
++
++        private bool tryGetLocalViewportBounds(out float minX, out float maxX, out float minY, out float maxY)
++        {
++            RectangleF screenBounds = ChildMaskingBounds;
++
++            if (!IsLoaded || screenBounds.Width <= 0 || screenBounds.Height <= 0)
++            {
++                minX = maxX = minY = maxY = 0;
++                return false;
++            }
++
++            Vector2 origin = slider.OriginPosition;
++            Vector2 c0 = ToLocalSpace(screenBounds.TopLeft) - origin;
++            Vector2 c1 = ToLocalSpace(screenBounds.TopRight) - origin;
++            Vector2 c2 = ToLocalSpace(screenBounds.BottomLeft) - origin;
++            Vector2 c3 = ToLocalSpace(screenBounds.BottomRight) - origin;
++
++            minX = MathF.Min(MathF.Min(c0.X, c1.X), MathF.Min(c2.X, c3.X));
++            maxX = MathF.Max(MathF.Max(c0.X, c1.X), MathF.Max(c2.X, c3.X));
++            minY = MathF.Min(MathF.Min(c0.Y, c1.Y), MathF.Min(c2.Y, c3.Y));
++            maxY = MathF.Max(MathF.Max(c0.Y, c1.Y), MathF.Max(c2.Y, c3.Y));
++
++            if (!float.IsFinite(minX) || !float.IsFinite(maxX) || !float.IsFinite(minY) || !float.IsFinite(maxY))
++                return false;
++
++            // Conservative margin covering legacy/argon tick sizes, 1.5x hit scale, elastic overshoot, Wiggle mod, and shake.
++            float margin = MathF.Max(OsuHitObject.OBJECT_RADIUS * 4f * MathF.Max(slider.HitObject.Scale, 1f), 256f);
++            minX -= margin;
++            maxX += margin;
++            minY -= margin;
++            maxY += margin;
++            return true;
++        }
++
++        protected override void UpdateAfterChildren()
++        {
++            base.UpdateAfterChildren();
++
++            int count = ticks.Count;
++            if (count == 0)
++                return;
++
++            if ((Clock as IGameplayClock)?.IsRewinding == true)
++            {
++                nextUnjudgedIndex = 0;
++                return;
++            }
++
++            double currentTime = Time.Current;
++
++            if (currentTime < lastJudgeTime)
++                nextUnjudgedIndex = 0;
++
++            lastJudgeTime = currentTime;
++
++            while (nextUnjudgedIndex < count)
++            {
++                DrawableSliderTick tick = ticks[nextUnjudgedIndex];
++
++                if (tick.Judged)
++                {
++                    nextUnjudgedIndex++;
++                    continue;
++                }
++
++                if (currentTime < tick.HitObject.StartTime)
++                    break;
++
++                tick.UpdateManagedResult();
++
++                if (!tick.Judged)
++                    break;
++
++                nextUnjudgedIndex++;
++            }
++        }
++    }
++}
+diff --git a/osu.Game.Rulesets.Osu/Skinning/Argon/ArgonFollowCircle.cs b/osu.Game.Rulesets.Osu/Skinning/Argon/ArgonFollowCircle.cs
+index ea21d71d5f..a1a9033401 100644
+--- a/osu.Game.Rulesets.Osu/Skinning/Argon/ArgonFollowCircle.cs
++++ b/osu.Game.Rulesets.Osu/Skinning/Argon/ArgonFollowCircle.cs
+@@ -96,6 +96,8 @@ protected override void OnSliderTick()
+             }
+         }
+ 
++        protected override bool HasSliderBreakAnimation => false;
++
+         protected override void OnSliderBreak()
+         {
+         }
+diff --git a/osu.Game.Rulesets.Osu/Skinning/Default/DefaultFollowCircle.cs b/osu.Game.Rulesets.Osu/Skinning/Default/DefaultFollowCircle.cs
+index 4adbfc3928..71c315e9b8 100644
+--- a/osu.Game.Rulesets.Osu/Skinning/Default/DefaultFollowCircle.cs
++++ b/osu.Game.Rulesets.Osu/Skinning/Default/DefaultFollowCircle.cs
+@@ -67,6 +67,8 @@ protected override void OnSliderTick()
+             }
+         }
+ 
++        protected override bool HasSliderBreakAnimation => false;
++
+         protected override void OnSliderBreak()
+         {
+         }
+diff --git a/osu.Game.Rulesets.Osu/Skinning/FollowCircle.cs b/osu.Game.Rulesets.Osu/Skinning/FollowCircle.cs
+index db789166c6..544af777f9 100644
+--- a/osu.Game.Rulesets.Osu/Skinning/FollowCircle.cs
++++ b/osu.Game.Rulesets.Osu/Skinning/FollowCircle.cs
+@@ -98,6 +98,9 @@ private void updateStateTransforms(DrawableHitObject d, ArmedState state)
+                     break;
+ 
+                 case ArmedState.Miss:
++                    if (!HasSliderBreakAnimation)
++                        break;
++
+                     switch (d)
+                     {
+                         case DrawableSliderTail:
+@@ -134,6 +137,8 @@ protected override void Dispose(bool isDisposing)
+ 
+         protected abstract void OnSliderTick();
+ 
++        protected virtual bool HasSliderBreakAnimation => true;
++
+         protected abstract void OnSliderBreak();
+     }
+ }
+diff --git a/osu.Game.Rulesets.Osu/UI/OsuPlayfield.cs b/osu.Game.Rulesets.Osu/UI/OsuPlayfield.cs
+index e379c44314..7f75fe87ab 100644
+--- a/osu.Game.Rulesets.Osu/UI/OsuPlayfield.cs
++++ b/osu.Game.Rulesets.Osu/UI/OsuPlayfield.cs
+@@ -2,6 +2,7 @@
+ // See the LICENCE file in the repository root for full licence text.
+ 
+ using System;
++using System.Collections.Generic;
+ using System.Diagnostics;
+ using System.Diagnostics.CodeAnalysis;
+ using System.Linq;
+@@ -69,10 +70,12 @@ public OsuPlayfield()
+                 FollowPoints = new FollowPointRenderer { RelativeSizeAxes = Axes.Both },
+                 judgementLayer = new JudgementContainer<DrawableOsuJudgement> { RelativeSizeAxes = Axes.Both },
+                 HitObjectContainer,
+-                judgementAboveHitObjectLayer = new Container { RelativeSizeAxes = Axes.Both },
++                judgementAboveHitObjectLayer = new NonInteractiveContainer { RelativeSizeAxes = Axes.Both },
+                 approachCircles = new ProxyContainer { RelativeSizeAxes = Axes.Both },
+             };
+ 
++            judgementLayer.JudgementRemoved += onJudgementRemoved;
++
+             HitPolicy = new StartTimeOrderedHitPolicy();
+ 
+             AddInternal(judgementPooler = new JudgementPooler<DrawableOsuJudgement>(new[]
+@@ -85,7 +88,7 @@ public OsuPlayfield()
+                 HitResult.SliderTailHit,
+                 HitResult.LargeTickMiss,
+                 HitResult.IgnoreMiss,
+-            }, onJudgementLoaded));
++            }));
+ 
+             NewResult += onNewResult;
+         }
+@@ -126,9 +129,12 @@ private void onDrawableHitObjectLoaded(Drawable drawable)
+             }
+         }
+ 
+-        private void onJudgementLoaded(DrawableOsuJudgement judgement)
++        private void onJudgementRemoved(DrawableOsuJudgement judgement)
+         {
+-            judgementAboveHitObjectLayer.Add(judgement.ProxiedAboveHitObjectsContent);
++            var proxy = judgement.ProxiedAboveHitObjectsContent;
++
++            if (proxy.Parent == judgementAboveHitObjectLayer)
++                judgementAboveHitObjectLayer.Remove(proxy, false);
+         }
+ 
+         [BackgroundDependencyLoader]
+@@ -140,24 +146,19 @@ private void load(OsuRulesetConfigManager? config, IBeatmap? beatmap)
+ 
+             RegisterPool<HitCircle, DrawableHitCircle>(20, 100);
+ 
+-            // handle edge cases where a beatmap has a slider with many repeats.
+-            int maxRepeatsOnOneSlider = 0;
+-            int maxTicksOnOneSlider = 0;
++            // Size slider and nested object pools from peak concurrent slider demand to avoid mid-map construction bursts.
++            int peakConcurrentSliders = 0;
++            int peakConcurrentTicks = 0;
++            int peakConcurrentRepeats = 0;
+ 
+             if (osuBeatmap != null)
+-            {
+-                foreach (var slider in osuBeatmap.HitObjects.OfType<Slider>())
+-                {
+-                    maxRepeatsOnOneSlider = Math.Max(maxRepeatsOnOneSlider, slider.RepeatCount);
+-                    maxTicksOnOneSlider = Math.Max(maxTicksOnOneSlider, slider.NestedHitObjects.OfType<SliderTick>().Count());
+-                }
+-            }
++                calculatePeakSliderPoolDemand(osuBeatmap, out peakConcurrentSliders, out peakConcurrentTicks, out peakConcurrentRepeats);
+ 
+-            RegisterPool<Slider, DrawableSlider>(20, 100);
+-            RegisterPool<SliderHeadCircle, DrawableSliderHead>(20, 100);
+-            RegisterPool<SliderTailCircle, DrawableSliderTail>(20, 100);
+-            RegisterPool<SliderTick, DrawableSliderTick>(Math.Max(maxTicksOnOneSlider, 20), Math.Max(maxTicksOnOneSlider, 200));
+-            RegisterPool<SliderRepeat, DrawableSliderRepeat>(Math.Max(maxRepeatsOnOneSlider, 20), Math.Max(maxRepeatsOnOneSlider, 200));
++            RegisterPool<Slider, DrawableSlider>(Math.Clamp(peakConcurrentSliders, 20, 128), Math.Max(peakConcurrentSliders, 100));
++            RegisterPool<SliderHeadCircle, DrawableSliderHead>(Math.Clamp(peakConcurrentSliders, 20, 128), Math.Max(peakConcurrentSliders, 100));
++            RegisterPool<SliderTailCircle, DrawableSliderTail>(Math.Clamp(peakConcurrentSliders, 20, 128), Math.Max(peakConcurrentSliders, 100));
++            RegisterPool<SliderTick, DrawableSliderTick>(Math.Clamp(peakConcurrentTicks, 20, 4096), Math.Max(peakConcurrentTicks, 200));
++            RegisterPool<SliderRepeat, DrawableSliderRepeat>(Math.Clamp(peakConcurrentRepeats, 20, 1024), Math.Max(peakConcurrentRepeats, 200));
+ 
+             RegisterPool<Spinner, DrawableSpinner>(2, 20);
+             RegisterPool<SpinnerTick, DrawableSpinnerTick>(10, 200);
+@@ -194,6 +195,9 @@ private void onNewResult(DrawableHitObject judgedObject, JudgementResult result)
+             if (!judgedObject.DisplayResult || !DisplayJudgements.Value)
+                 return;
+ 
++            if (judgedObject is DrawableOsuHitObject osuObject && !isJudgementPotentiallyVisible(osuObject))
++                return;
++
+             var explosion = judgementPooler.Get(result.Type, doj => doj.Apply(result, judgedObject));
+ 
+             if (explosion == null)
+@@ -201,9 +205,84 @@ private void onNewResult(DrawableHitObject judgedObject, JudgementResult result)
+ 
+             judgementLayer.Add(explosion);
+ 
+-            // the proxied content is added to judgementAboveHitObjectLayer once, on first load, and never removed from it.
+-            // ensure that ordering is consistent with expectations (latest judgement should be front-most).
+-            judgementAboveHitObjectLayer.ChangeChildDepth(explosion.ProxiedAboveHitObjectsContent, (float)-result.TimeAbsolute);
++            var proxy = explosion.ProxiedAboveHitObjectsContent;
++            float depth = (float)-result.TimeAbsolute;
++
++            if (proxy.Parent == null)
++            {
++                proxy.Depth = depth;
++                judgementAboveHitObjectLayer.Add(proxy);
++            }
++            else
++            {
++                judgementAboveHitObjectLayer.ChangeChildDepth(proxy, depth);
++            }
++        }
++
++        private static void calculatePeakSliderPoolDemand(OsuBeatmap beatmap, out int peakSliders, out int peakTicks, out int peakRepeats)
++        {
++            var events = new List<(double time, int sliderDelta, int tickDelta, int repeatDelta)>();
++
++            foreach (var slider in beatmap.HitObjects.OfType<Slider>())
++            {
++                int tickCount = 0;
++
++                for (int i = 0; i < slider.NestedHitObjects.Count; i++)
++                {
++                    if (slider.NestedHitObjects[i] is SliderTick)
++                        tickCount++;
++                }
++
++                int repeatCount = slider.RepeatCount;
++                events.Add((slider.StartTime - slider.TimePreempt, 1, tickCount, repeatCount));
++                events.Add((slider.EndTime + 240, -1, -tickCount, -repeatCount));
++            }
++
++            // Process additions before removals at equal timestamps for a conservative peak estimate.
++            events.Sort(static (a, b) =>
++            {
++                int cmp = a.time.CompareTo(b.time);
++                return cmp != 0 ? cmp : b.sliderDelta.CompareTo(a.sliderDelta);
++            });
++
++            peakSliders = peakTicks = peakRepeats = 0;
++            int currentSliders = 0;
++            int currentTicks = 0;
++            int currentRepeats = 0;
++
++            for (int i = 0; i < events.Count; i++)
++            {
++                var e = events[i];
++                currentSliders += e.sliderDelta;
++                currentTicks += e.tickDelta;
++                currentRepeats += e.repeatDelta;
++
++                if (currentSliders > peakSliders) peakSliders = currentSliders;
++                if (currentTicks > peakTicks) peakTicks = currentTicks;
++                if (currentRepeats > peakRepeats) peakRepeats = currentRepeats;
++            }
++        }
++
++        private bool isJudgementPotentiallyVisible(DrawableOsuHitObject osuObject)
++        {
++            RectangleF screenBounds = ChildMaskingBounds;
++            if (screenBounds.Width <= 0 || screenBounds.Height <= 0)
++                return true;
++
++            Vector2 screenPos = osuObject switch
++            {
++                DrawableSlider slider => slider.TailCircle.ToScreenSpace(slider.TailCircle.OriginPosition),
++                DrawableSliderTick tick => tick.GetScreenSpacePosition(),
++                _ => osuObject.ToScreenSpace(osuObject.OriginPosition),
++            };
++
++            if (!float.IsFinite(screenPos.X) || !float.IsFinite(screenPos.Y))
++                return true;
++
++            float playfieldScale = MathF.Max(1f, ScreenSpaceDrawQuad.AABBFloat.Width / BASE_SIZE.X);
++            float margin = MathF.Max(512f * playfieldScale, MathF.Max(screenBounds.Width, screenBounds.Height) * 0.5f);
++
++            return screenBounds.Inflate(margin).Contains(screenPos);
+         }
+ 
+         public override bool ReceivePositionalInputAt(Vector2 screenSpacePos) => HitObjectContainer.ReceivePositionalInputAt(screenSpacePos);
+@@ -222,6 +301,12 @@ private partial class ProxyContainer : LifetimeManagementContainer
+             public void Add(Drawable proxy) => AddInternal(proxy);
+         }
+ 
++        private partial class NonInteractiveContainer : Container
++        {
++            public override bool PropagatePositionalInputSubTree => false;
++            public override bool PropagateNonPositionalInputSubTree => false;
++        }
++
+         private class OsuHitObjectLifetimeEntry : HitObjectLifetimeEntry
+         {
+             public OsuHitObjectLifetimeEntry(HitObject hitObject)
+diff --git a/osu.Game.Tests/Visual/Editing/TestSceneEditorSamplePlayback.cs b/osu.Game.Tests/Visual/Editing/TestSceneEditorSamplePlayback.cs
+index 092b2bc01c..6674a509d3 100644
+--- a/osu.Game.Tests/Visual/Editing/TestSceneEditorSamplePlayback.cs
++++ b/osu.Game.Tests/Visual/Editing/TestSceneEditorSamplePlayback.cs
+@@ -9,6 +9,7 @@
+ using osu.Game.Rulesets;
+ using osu.Game.Rulesets.Osu;
+ using osu.Game.Rulesets.Osu.Objects.Drawables;
++using osu.Game.Rulesets.UI;
+ using osu.Game.Skinning;
+ 
+ namespace osu.Game.Tests.Visual.Editing
+@@ -22,9 +23,13 @@ public void TestSlidingSampleStopsOnSeek()
+         {
+             DrawableSlider slider = null;
+             PoolableSkinnableSample[] loopingSamples = null;
+-            PoolableSkinnableSample[] onceOffSamples = null;
++            PlayfieldHitSamplePlayer samplePlayer = null;
+ 
+-            AddStep("get first slider", () => slider = Editor.ChildrenOfType<DrawableSlider>().OrderBy(s => s.HitObject.StartTime).First());
++            AddStep("get first slider", () =>
++            {
++                slider = Editor.ChildrenOfType<DrawableSlider>().OrderBy(s => s.HitObject.StartTime).First();
++                samplePlayer = Editor.ChildrenOfType<PlayfieldHitSamplePlayer>().First();
++            });
+ 
+             AddStep("start playback", () => EditorClock.Start());
+ 
+@@ -33,7 +38,6 @@ public void TestSlidingSampleStopsOnSeek()
+                 if (!slider.Tracking.Value)
+                     return false;
+ 
+-                onceOffSamples = slider.ChildrenOfType<PoolableSkinnableSample>().Where(s => !s.Looping).ToArray();
+                 loopingSamples = slider.ChildrenOfType<PoolableSkinnableSample>().Where(s => s.Looping).ToArray();
+ 
+                 if (!loopingSamples.Any(s => s.Playing))
+@@ -43,7 +47,7 @@ public void TestSlidingSampleStopsOnSeek()
+                 return true;
+             });
+ 
+-            AddAssert("non-looping samples are playing", () => onceOffSamples.Length == 4 && loopingSamples.All(s => s.Played || s.Playing));
++            AddAssert("non-looping samples were played", () => samplePlayer.PlayedCount > 0);
+             AddAssert("looping samples are not playing", () => loopingSamples.Length == 1 && loopingSamples.All(s => s.Played && !s.Playing));
+         }
+     }
+diff --git a/osu.Game/Rulesets/Judgements/DrawableJudgement.cs b/osu.Game/Rulesets/Judgements/DrawableJudgement.cs
+index 3e70f52ee7..32c0a49be5 100644
+--- a/osu.Game/Rulesets/Judgements/DrawableJudgement.cs
++++ b/osu.Game/Rulesets/Judgements/DrawableJudgement.cs
+@@ -29,6 +29,9 @@ public partial class DrawableJudgement : PoolableDrawable
+ 
+         public override bool RemoveCompletedTransforms => false;
+ 
++        public override bool PropagatePositionalInputSubTree => false;
++        public override bool PropagateNonPositionalInputSubTree => false;
++
+         protected SkinnableDrawable? JudgementBody { get; private set; }
+ 
+         private readonly Container aboveHitObjectsContent;
+@@ -192,5 +195,13 @@ void proxyContent()
+         }
+ 
+         protected virtual Drawable CreateDefaultJudgement(HitResult result) => new DefaultJudgementPiece(result);
++
++        protected override void Dispose(bool isDisposing)
++        {
++            base.Dispose(isDisposing);
++
++            if (proxiedAboveHitObjectsContent.IsValueCreated && proxiedAboveHitObjectsContent.Value.Parent == null)
++                proxiedAboveHitObjectsContent.Value.Dispose();
++        }
+     }
+ }
+diff --git a/osu.Game/Rulesets/Objects/Drawables/DrawableHitObject.cs b/osu.Game/Rulesets/Objects/Drawables/DrawableHitObject.cs
+index a012c34e26..06f16ed2ac 100644
+--- a/osu.Game/Rulesets/Objects/Drawables/DrawableHitObject.cs
++++ b/osu.Game/Rulesets/Objects/Drawables/DrawableHitObject.cs
+@@ -59,12 +59,15 @@ public abstract partial class DrawableHitObject : PoolableDrawableWithLifetime<H
+         /// </summary>
+         public readonly Bindable<Color4> AccentColour = new Bindable<Color4>(Color4.Gray);
+ 
+-        protected PausableSkinnableSound Samples { get; private set; }
+-
+         private bool samplesLoaded;
+ 
+         public virtual IEnumerable<HitSampleInfo> GetSamples() => HitObject.Samples;
+ 
++        /// <summary>
++        /// The playback frequency multiplier applied to one-shot samples played by this <see cref="DrawableHitObject"/>.
++        /// </summary>
++        protected virtual double SamplePlaybackFrequency => 1;
++
+         private readonly List<DrawableHitObject> nestedHitObjects = new List<DrawableHitObject>();
+         public SlimReadOnlyListWrapper<DrawableHitObject> NestedHitObjects => nestedHitObjects.AsSlimReadOnly();
+ 
+@@ -160,6 +163,10 @@ public abstract partial class DrawableHitObject : PoolableDrawableWithLifetime<H
+         [CanBeNull]
+         private GameplayState gameplayState { get; set; }
+ 
++        [Resolved(CanBeNull = true)]
++        [CanBeNull]
++        private PlayfieldHitSamplePlayer hitSamplePlayer { get; set; }
++
+         /// <summary>
+         /// Whether the initialization logic in <see cref="Playfield" /> has applied.
+         /// </summary>
+@@ -167,7 +174,7 @@ public abstract partial class DrawableHitObject : PoolableDrawableWithLifetime<H
+ 
+         /// <summary>
+         /// The minimum allowable volume for sample playback.
+-        /// <see cref="Samples"/> quieter than that will be forcibly played at this volume instead.
++        /// Samples returned by <see cref="GetSamples"/> that are quieter than this will be forcibly played at this volume instead.
+         /// </summary>
+         /// <remarks>
+         /// <para>
+@@ -206,12 +213,6 @@ private void load(IGameplaySettings gameplaySettings, ISkinSource skinSource)
+             positionalHitsoundsLevel.BindTo(gameplaySettings.PositionalHitsoundsLevel);
+             comboColourBrightness.BindTo(gameplaySettings.ComboColourNormalisationAmount);
+ 
+-            // Explicit non-virtual function call in case a DrawableHitObject overrides AddInternal.
+-            base.AddInternal(Samples = new PausableSkinnableSound
+-            {
+-                MinimumSampleVolume = MINIMUM_SAMPLE_VOLUME
+-            });
+-
+             CurrentSkin = skinSource;
+             CurrentSkin.SourceChanged += skinSourceChanged;
+         }
+@@ -345,7 +346,6 @@ protected sealed override void OnFree(HitObjectLifetimeEntry entry)
+ 
+             // Release the samples for other hitobjects to use.
+             samplesLoaded = false;
+-            Samples?.ClearSamples();
+ 
+             foreach (var obj in nestedHitObjects)
+             {
+@@ -389,16 +389,11 @@ protected virtual void OnFree()
+         }
+ 
+         /// <summary>
+-        /// Invoked by the base <see cref="DrawableHitObject"/> to populate samples, once on initial load and potentially again on any change to the samples collection.
++        /// Invoked by the base <see cref="DrawableHitObject"/> to populate custom samples (such as looping samples),
++        /// once on initial load and potentially again on any change to the samples collection.
+         /// </summary>
+         protected virtual void LoadSamples()
+         {
+-            var samples = GetSamples().ToArray();
+-
+-            if (samples.Length <= 0)
+-                return;
+-
+-            Samples.Samples = samples.Cast<ISampleInfo>().ToArray();
+         }
+ 
+         private void onNewResult(DrawableHitObject drawableHitObject, JudgementResult result) => OnNewResult?.Invoke(drawableHitObject, result);
+@@ -464,6 +459,18 @@ protected override void ClearInternal(bool disposeChildren = true) =>
+             throw new InvalidOperationException(
+                 $"Should never clear a {nameof(DrawableHitObject)} as the base implementation adds components. If attempting to use {nameof(InternalChild)} or {nameof(InternalChildren)}, using {nameof(AddInternal)} or {nameof(AddRangeInternal)} instead.");
+ 
++        /// <summary>
++        /// Whether visual state transforms should be deferred (for example when a nested hit object is culled off-screen).
++        /// </summary>
++        protected virtual bool DeferStateTransforms => false;
++
++        /// <summary>
++        /// Sets <see cref="Drawable.LifetimeEnd"/> when <see cref="DeferStateTransforms"/> is true and state transforms are skipped.
++        /// </summary>
++        protected virtual void UpdateDeferredState(ArmedState state)
++        {
++        }
++
+         protected void UpdateState(ArmedState newState, bool force = false)
+         {
+             if (State.Value == newState && !force)
+@@ -473,6 +480,25 @@ protected void UpdateState(ArmedState newState, bool force = false)
+ 
+             clearExistingStateTransforms();
+ 
++            if (DeferStateTransforms)
++            {
++                state.Value = newState;
++
++                UpdateDeferredState(newState);
++
++                if (LifetimeEnd == double.MaxValue && (state.Value != ArmedState.Idle || HitObject.HitWindows == null))
++                    LifetimeEnd = HitStateUpdateTime;
++
++                // Notify custom state listeners on hit/miss transitions even while visuals are deferred (e.g. FollowCircle animations).
++                if (newState != ArmedState.Idle)
++                    ApplyCustomUpdateState?.Invoke(this, newState);
++
++                if (!force && newState == ArmedState.Hit)
++                    PlaySamples();
++
++                return;
++            }
++
+             double initialTransformsTime = HitObject.StartTime - InitialLifetimeOffset;
+ 
+             AnimationStartTime.Value = initialTransformsTime;
+@@ -489,7 +515,7 @@ protected void UpdateState(ArmedState newState, bool force = false)
+             state.Value = newState;
+ 
+             if (LifetimeEnd == double.MaxValue && (state.Value != ArmedState.Idle || HitObject.HitWindows == null))
+-                LifetimeEnd = Math.Max(LatestTransformEndTime, HitStateUpdateTime + (Samples?.Length ?? 0));
++                LifetimeEnd = Math.Max(LatestTransformEndTime, HitStateUpdateTime);
+ 
+             // apply any custom state overrides
+             ApplyCustomUpdateState?.Invoke(this, newState);
+@@ -615,12 +641,10 @@ protected double CalculateSamplePlaybackBalance(double position)
+         /// </summary>
+         public virtual void PlaySamples()
+         {
+-            if (Samples != null)
+-            {
+-                Samples.Balance.Value = CalculateSamplePlaybackBalance(SamplePlaybackPosition);
+-                Samples.Play();
+-                gameplayState?.ApplySamples(Samples.Samples);
+-            }
++            if (hitSamplePlayer != null)
++                hitSamplePlayer.Play(GetSamples(), CalculateSamplePlaybackBalance(SamplePlaybackPosition), SamplePlaybackFrequency, MINIMUM_SAMPLE_VOLUME);
++            else if (gameplayState != null)
++                gameplayState.ApplySamples(GetSamples().Cast<ISampleInfo>().ToArray());
+         }
+ 
+         /// <summary>
+@@ -629,8 +653,6 @@ public virtual void PlaySamples()
+         /// </summary>
+         public virtual void StopAllSamples()
+         {
+-            if (Samples?.Looping == true)
+-                Samples.Stop();
+         }
+ 
+         #endregion
+diff --git a/osu.Game/Rulesets/UI/JudgementContainer.cs b/osu.Game/Rulesets/UI/JudgementContainer.cs
+index 86ab213ca1..1519420067 100644
+--- a/osu.Game/Rulesets/UI/JudgementContainer.cs
++++ b/osu.Game/Rulesets/UI/JudgementContainer.cs
+@@ -2,23 +2,69 @@
+ // See the LICENCE file in the repository root for full licence text.
+ 
+ using System;
++using System.Collections.Generic;
++using osu.Framework.Graphics;
+ using osu.Framework.Graphics.Containers;
+ using osu.Game.Rulesets.Judgements;
++using osu.Game.Rulesets.Objects;
+ 
+ namespace osu.Game.Rulesets.UI
+ {
+     public partial class JudgementContainer<T> : Container<T>
+         where T : DrawableJudgement
+     {
++        public override bool PropagatePositionalInputSubTree => false;
++        public override bool PropagateNonPositionalInputSubTree => false;
++
++        private readonly Dictionary<HitObject, T> activeJudgements = new Dictionary<HitObject, T>();
++
++        public event Action<T>? JudgementRemoved;
++
+         public override void Add(T judgement)
+         {
+             ArgumentNullException.ThrowIfNull(judgement);
+ 
+             // remove any existing judgements for the judged object.
+             // this can be the case when rewinding.
+-            RemoveAll(c => c.JudgedHitObject == judgement.JudgedHitObject, false);
++            if (judgement.JudgedHitObject != null && activeJudgements.TryGetValue(judgement.JudgedHitObject, out var existing))
++                Remove(existing, false);
+ 
+             base.Add(judgement);
++
++            if (judgement.JudgedHitObject != null)
++                activeJudgements[judgement.JudgedHitObject] = judgement;
++        }
++
++        protected override bool RemoveInternal(Drawable drawable, bool disposeImmediately)
++        {
++            T? judgement = drawable as T;
++            HitObject? judgedHitObject = judgement?.JudgedHitObject;
++
++            if (!base.RemoveInternal(drawable, disposeImmediately))
++                return false;
++
++            if (judgedHitObject != null && activeJudgements.TryGetValue(judgedHitObject, out var existing) && ReferenceEquals(existing, judgement))
++                activeJudgements.Remove(judgedHitObject);
++
++            if (judgement != null)
++                JudgementRemoved?.Invoke(judgement);
++
++            return true;
++        }
++
++        protected override void ClearInternal(bool disposeChildren)
++        {
++            if (JudgementRemoved != null)
++            {
++                for (int i = 0; i < InternalChildren.Count; i++)
++                {
++                    if (InternalChildren[i] is T judgement)
++                        JudgementRemoved.Invoke(judgement);
++                }
++            }
++
++            activeJudgements.Clear();
++            base.ClearInternal(disposeChildren);
+         }
+     }
+ }
+diff --git a/osu.Game/Rulesets/UI/Playfield.cs b/osu.Game/Rulesets/UI/Playfield.cs
+index 90a2f63faa..4ab444b646 100644
+--- a/osu.Game/Rulesets/UI/Playfield.cs
++++ b/osu.Game/Rulesets/UI/Playfield.cs
+@@ -109,6 +109,9 @@ public IEnumerable<DrawableHitObject> AllHitObjects
+         [CanBeNull]
+         protected IReadOnlyList<Mod> Mods { get; private set; }
+ 
++        [Cached]
++        internal PlayfieldHitSamplePlayer HitSamplePlayer { get; }
++
+         private readonly HitObjectEntryManager entryManager = new HitObjectEntryManager();
+ 
+         private readonly Stack<HitObjectLifetimeEntry> judgedEntries;
+@@ -131,11 +134,15 @@ protected Playfield()
+             entryManager.OnEntryRemoved += onEntryRemoved;
+ 
+             judgedEntries = new Stack<HitObjectLifetimeEntry>();
++
++            HitSamplePlayer = new PlayfieldHitSamplePlayer();
+         }
+ 
+         [BackgroundDependencyLoader]
+         private void load()
+         {
++            AddInternal(HitSamplePlayer);
++
+             Cursor = CreateCursor();
+ 
+             if (Cursor != null)
+@@ -309,10 +316,13 @@ private void preloadSamples(HitObject hitObject)
+         {
+             // prepare sample pools ahead of time so we're not initialising at runtime.
+             foreach (var sample in hitObject.Samples)
+-                prepareSamplePool(sample);
++                HitSamplePlayer.Preload(sample);
+ 
+             foreach (var sample in hitObject.AuxiliarySamples)
++            {
++                HitSamplePlayer.Preload(sample);
+                 prepareSamplePool(sample);
++            }
+ 
+             foreach (var nestedObject in hitObject.NestedHitObjects)
+                 preloadSamples(nestedObject);
+diff --git a/osu.Game/Rulesets/UI/PlayfieldHitSamplePlayer.cs b/osu.Game/Rulesets/UI/PlayfieldHitSamplePlayer.cs
+new file mode 100644
+index 0000000000..71b01748f8
+--- /dev/null
++++ b/osu.Game/Rulesets/UI/PlayfieldHitSamplePlayer.cs
+@@ -0,0 +1,226 @@
++// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
++// See the LICENCE file in the repository root for full licence text.
++
++using System;
++using System.Collections.Generic;
++using System.Threading;
++using osu.Framework.Allocation;
++using osu.Framework.Audio.Mixing;
++using osu.Framework.Audio.Sample;
++using osu.Framework.Bindables;
++using osu.Framework.Graphics;
++using osu.Framework.Graphics.Containers;
++using osu.Framework.Lists;
++using osu.Game.Audio;
++using osu.Game.Rulesets.Objects.Drawables;
++using osu.Game.Screens.Play;
++using osu.Game.Skinning;
++
++namespace osu.Game.Rulesets.UI
++{
++    /// <summary>
++    /// Plays one-shot hit object samples at the playfield level without attaching audio drawable subtrees to every <see cref="DrawableHitObject"/>.
++    /// </summary>
++    internal partial class PlayfieldHitSamplePlayer : SkinReloadableDrawable
++    {
++        public override bool PropagatePositionalInputSubTree => false;
++        public override bool PropagateNonPositionalInputSubTree => false;
++
++        private readonly MixerAudioContainer audioContainer;
++        private readonly IBindable<bool> samplePlaybackDisabled = new Bindable<bool>();
++
++        private readonly Lock sampleLock = new Lock();
++        private readonly HashSet<ISampleInfo> preloadedSamples = new HashSet<ISampleInfo>();
++        private readonly Dictionary<ISampleInfo, ISample?> resolvedSamples = new Dictionary<ISampleInfo, ISample?>();
++
++        [Resolved(CanBeNull = true)]
++        private GameplayState? gameplayState { get; set; }
++
++        internal int PlayedCount { get; private set; }
++
++        public PlayfieldHitSamplePlayer()
++        {
++            InternalChild = audioContainer = new MixerAudioContainer();
++        }
++
++        [BackgroundDependencyLoader(true)]
++        private void load(ISamplePlaybackDisabler? samplePlaybackDisabler)
++        {
++            if (samplePlaybackDisabler != null)
++                samplePlaybackDisabled.BindTo(samplePlaybackDisabler.SamplePlaybackDisabled);
++        }
++
++        public void Preload(ISampleInfo sampleInfo)
++        {
++            bool added;
++
++            lock (sampleLock)
++                added = preloadedSamples.Add(sampleInfo);
++
++            if (added && LoadState >= LoadState.Ready)
++                getOrResolveSample(sampleInfo);
++        }
++
++        protected override void SkinChanged(ISkinSource skin)
++        {
++            base.SkinChanged(skin);
++
++            List<ISample> oldSamples;
++            ISampleInfo[] toPreload;
++
++            lock (sampleLock)
++            {
++                oldSamples = new List<ISample>(resolvedSamples.Count);
++
++                foreach (var sample in resolvedSamples.Values)
++                {
++                    if (sample != null)
++                        oldSamples.Add(sample);
++                }
++
++                resolvedSamples.Clear();
++                toPreload = new ISampleInfo[preloadedSamples.Count];
++                preloadedSamples.CopyTo(toPreload);
++            }
++
++            foreach (var old in oldSamples)
++                (old as IDisposable)?.Dispose();
++
++            foreach (var info in toPreload)
++                resolveAndCacheSample(skin, info);
++        }
++
++        public void Play(IEnumerable<HitSampleInfo> samples, double balance, double frequency = 1, int minimumSampleVolume = DrawableHitObject.MINIMUM_SAMPLE_VOLUME)
++        {
++            ICollection<HitSampleInfo>? sampleCollection = samples as ICollection<HitSampleInfo>;
++
++            if (sampleCollection != null && sampleCollection.Count == 0)
++            {
++                gameplayState?.ApplySamples(Array.Empty<ISampleInfo>());
++                return;
++            }
++
++            ISampleInfo[]? appliedArray = gameplayState != null && sampleCollection != null ? new ISampleInfo[sampleCollection.Count] : null;
++            List<ISampleInfo>? appliedList = gameplayState != null && sampleCollection == null ? new List<ISampleInfo>() : null;
++            int appliedIndex = 0;
++
++            bool playbackDisabled = samplePlaybackDisabled.Value;
++
++            if (!playbackDisabled)
++                FlushPendingSkinChanges();
++
++            double aggregateVolume = audioContainer.AggregateVolume.Value;
++
++            foreach (var sampleInfo in samples)
++            {
++                if (appliedArray != null)
++                    appliedArray[appliedIndex++] = sampleInfo;
++                else
++                    appliedList?.Add(sampleInfo);
++
++                if (playbackDisabled)
++                    continue;
++
++                double volume = Math.Max(sampleInfo.Volume, minimumSampleVolume) / 100.0;
++                if (aggregateVolume * volume <= 0)
++                    continue;
++
++                ISample? sample = getOrResolveSample(sampleInfo);
++                if (sample == null)
++                    continue;
++
++                var channel = sample.GetChannel();
++                audioContainer.AttachChannel(channel);
++                channel.Volume.Value = volume;
++                channel.Balance.Value = balance;
++
++                if (frequency != 1)
++                    channel.Frequency.Value = frequency;
++
++                channel.Play();
++                PlayedCount++;
++            }
++
++            if (appliedArray != null)
++                gameplayState!.ApplySamples(appliedArray);
++            else if (appliedList != null)
++                gameplayState!.ApplySamples(appliedList.Count == 0 ? Array.Empty<ISampleInfo>() : appliedList.ToArray());
++        }
++
++        private ISample? getOrResolveSample(ISampleInfo sampleInfo)
++        {
++            lock (sampleLock)
++            {
++                if (resolvedSamples.TryGetValue(sampleInfo, out var cached))
++                    return cached;
++            }
++
++            return resolveAndCacheSample(CurrentSkin, sampleInfo);
++        }
++
++        private ISample? resolveAndCacheSample(ISkinSource? skin, ISampleInfo sampleInfo)
++        {
++            if (skin == null)
++                return null;
++
++            ISample? sample = skin.GetSample(sampleInfo);
++            sample?.BindAdjustments(audioContainer);
++
++            ISample? duplicateToDispose = null;
++
++            lock (sampleLock)
++            {
++                if (resolvedSamples.TryGetValue(sampleInfo, out var existing))
++                {
++                    duplicateToDispose = sample;
++                    sample = existing;
++                }
++                else
++                {
++                    resolvedSamples[sampleInfo] = sample;
++                }
++            }
++
++            (duplicateToDispose as IDisposable)?.Dispose();
++            return sample;
++        }
++
++        protected override void Dispose(bool isDisposing)
++        {
++            base.Dispose(isDisposing);
++
++            lock (sampleLock)
++            {
++                foreach (var sample in resolvedSamples.Values)
++                    (sample as IDisposable)?.Dispose();
++
++                resolvedSamples.Clear();
++            }
++        }
++
++        private partial class MixerAudioContainer : AudioContainer
++        {
++            private readonly WeakList<SampleChannel> playingChannels = new WeakList<SampleChannel>();
++            private IAudioMixer? mixer;
++
++            public void AttachChannel(SampleChannel channel)
++            {
++                playingChannels.Add(channel);
++                mixer?.Add(channel);
++            }
++
++            protected override void OnMixerChanged(ValueChangedEvent<IAudioMixer> mixer)
++            {
++                base.OnMixerChanged(mixer);
++
++                this.mixer = mixer.NewValue;
++
++                foreach (var channel in playingChannels)
++                {
++                    mixer.OldValue?.Remove(channel);
++                    mixer.NewValue?.Add(channel);
++                }
++            }
++        }
++    }
++}
+-- 
+2.56.1
+

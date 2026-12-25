@@ -1,0 +1,1698 @@
+From fed38c0e842931a766f7c48239bd78d95655e007 Mon Sep 17 00:00:00 2001
+From: shavitush <3672466+shavitush@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 23:50:33 +0200
+Subject: [PATCH] Mania: optimize hold note layout, skinning, hit policy, and
+ scrolling
+
+- Flatten DrawableHoldNote containers, cache layout geometry and masking state, allocate sliding samples lazily only when PlaySlidingSamples is set, clear hold and miss state on recycle, and disable non-positional input traversal on DrawableHoldNoteHead and DrawableHoldNoteTail.
+- Consolidate LegacyBodyPiece and LegacyNotePiece textures and animations, avoiding mid-animation starts while unheld, and move per-hold-note legacy lights onto a shared Column overlay with generation-checked async skin loading.
+- Add allocation-free GetNextAliveObject and CollectAliveObjectsEndingBefore helpers in HitObjectContainer for OrderedHitPolicy.
+- Cache current-time relative positions and last control point interval index in SequentialScrollAlgorithm, fixing TimeAt when no control points exist.
+- Add TestSceneHoldNoteOptimizations covering hold note layout, animation alignment, shared hold lights, hit policy, and scroll algorithm parity.
+---
+ .../TestSceneHoldNoteOptimizations.cs         | 404 ++++++++++++++++++
+ .../Objects/Drawables/DrawableHoldNote.cs     | 193 +++++----
+ .../Objects/Drawables/DrawableHoldNoteHead.cs |   2 +
+ .../Objects/Drawables/DrawableHoldNoteTail.cs |   2 +
+ .../Skinning/Default/DefaultBodyPiece.cs      |  19 +-
+ .../Skinning/Legacy/LegacyBodyPiece.cs        | 178 +++-----
+ .../Skinning/Legacy/LegacyNotePiece.cs        |  47 +-
+ osu.Game.Rulesets.Mania/UI/Column.cs          | 194 ++++++++-
+ .../UI/OrderedHitPolicy.cs                    |  29 +-
+ osu.Game/Rulesets/UI/HitObjectContainer.cs    |  71 +++
+ .../Algorithms/SequentialScrollAlgorithm.cs   |  56 ++-
+ 11 files changed, 949 insertions(+), 246 deletions(-)
+ create mode 100644 osu.Game.Rulesets.Mania.Tests/TestSceneHoldNoteOptimizations.cs
+
+diff --git a/osu.Game.Rulesets.Mania.Tests/TestSceneHoldNoteOptimizations.cs b/osu.Game.Rulesets.Mania.Tests/TestSceneHoldNoteOptimizations.cs
+new file mode 100644
+index 0000000000..5b04599351
+--- /dev/null
++++ b/osu.Game.Rulesets.Mania.Tests/TestSceneHoldNoteOptimizations.cs
+@@ -0,0 +1,404 @@
++// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
++// See the LICENCE file in the repository root for full licence text.
++
++using System;
++using System.Collections.Generic;
++using System.IO;
++using System.Linq;
++using NUnit.Framework;
++using osu.Framework.Allocation;
++using osu.Framework.Bindables;
++using osu.Framework.Graphics;
++using osu.Framework.Graphics.Animations;
++using osu.Framework.Graphics.Containers;
++using osu.Framework.Graphics.Sprites;
++using osu.Framework.Graphics.Textures;
++using osu.Framework.Input.Events;
++using osu.Framework.Testing;
++using osu.Framework.Timing;
++using osu.Game.Beatmaps;
++using osu.Game.Beatmaps.ControlPoints;
++using osu.Game.IO;
++using osu.Game.Rulesets.Mania.Beatmaps;
++using osu.Game.Rulesets.Mania.Objects;
++using osu.Game.Rulesets.Mania.Objects.Drawables;
++using osu.Game.Rulesets.Mania.Skinning.Default;
++using osu.Game.Rulesets.Mania.Skinning.Legacy;
++using osu.Game.Rulesets.Mania.UI;
++using osu.Game.Rulesets.Objects;
++using osu.Game.Rulesets.Objects.Drawables;
++using osu.Game.Rulesets.Timing;
++using osu.Game.Rulesets.UI;
++using osu.Game.Rulesets.UI.Scrolling;
++using osu.Game.Rulesets.UI.Scrolling.Algorithms;
++using osu.Game.Skinning;
++using osu.Game.Tests.Visual;
++using osuTK;
++
++namespace osu.Game.Rulesets.Mania.Tests
++{
++    [HeadlessTest]
++    public partial class TestSceneHoldNoteOptimizations : OsuTestScene
++    {
++        [Resolved]
++        private SkinManager skinManager { get; set; } = null!;
++
++        [TestCase(ScrollingDirection.Down, false)]
++        [TestCase(ScrollingDirection.Up, false)]
++        [TestCase(ScrollingDirection.Down, true)]
++        [TestCase(ScrollingDirection.Up, true)]
++        public void TestDynamicMaskingAndLazySlidingSample(ScrollingDirection direction, bool oldSkin)
++        {
++            ManualClock clock = null!;
++            DrawableHoldNote normalHold = null!;
++            DrawableHoldNote shortHold = null!;
++            DrawableHoldNote convertedHold = null!;
++            Container normalClip = null!;
++            Container shortClip = null!;
++
++            AddStep("setup playfield", () =>
++            {
++                clock = new ManualClock { CurrentTime = 515, IsRunning = true };
++
++                var beatmap = new ManiaBeatmap(new StageDefinition(4))
++                {
++                    BeatmapInfo =
++                    {
++                        Ruleset = new ManiaRuleset().RulesetInfo,
++                        Difficulty = new BeatmapDifficulty { CircleSize = 4, OverallDifficulty = 5, SliderTickRate = 4 }
++                    }
++                };
++                beatmap.ControlPointInfo.Add(0, new TimingControlPoint { BeatLength = 500 });
++
++                var n1 = new HoldNote { StartTime = 1000, Duration = 500, Column = 0, PlaySlidingSamples = false };
++                var n2 = new HoldNote { StartTime = 1000, Duration = 0, Column = 1, PlaySlidingSamples = false };
++                var n3 = new HoldNote { StartTime = 1000, Duration = 500, Column = 2, PlaySlidingSamples = true };
++
++                beatmap.HitObjects.Add(n1);
++                beatmap.HitObjects.Add(n2);
++                beatmap.HitObjects.Add(n3);
++
++                foreach (var ho in beatmap.HitObjects)
++                    ho.ApplyDefaults(beatmap.ControlPointInfo, beatmap.BeatmapInfo.Difficulty);
++
++                var ruleset = new ManiaRuleset();
++                var drawableRuleset = (DrawableManiaRuleset)ruleset.CreateDrawableRulesetWith(beatmap);
++
++                var skin = oldSkin ? new AnimatedLegacySkin(skinManager) : new DefaultLegacySkin(skinManager);
++                Child = new IsolatedSkinProvidingContainer(skin)
++                {
++                    RelativeSizeAxes = Axes.Both,
++                    Child = new RulesetSkinProvidingContainer(ruleset, beatmap, null)
++                    {
++                        RelativeSizeAxes = Axes.Both,
++                        Clock = new FramedClock(clock),
++                        Child = drawableRuleset,
++                    }
++                };
++
++                ((Bindable<ScrollingDirection>)drawableRuleset.ScrollingInfo.Direction).Value = direction;
++            });
++
++            AddUntilStep("wait for hold notes alive", () => this.ChildrenOfType<DrawableHoldNote>().Count(h => h.IsAlive) == 3);
++
++            AddStep("locate hold notes", () =>
++            {
++                var holds = this.ChildrenOfType<DrawableHoldNote>().Where(h => h.IsAlive).ToList();
++                normalHold = holds.Single(h => h.HitObject.Column == 0);
++                shortHold = holds.Single(h => h.HitObject.Column == 1);
++                convertedHold = holds.Single(h => h.HitObject.Column == 2);
++
++                normalClip = normalHold.ChildrenOfType<Container>().First();
++                shortClip = shortHold.ChildrenOfType<Container>().First();
++            });
++
++            AddAssert("unheld normal hold note is unmasked", () => normalClip.Masking, () => Is.False);
++            AddAssert("zero-length hold note enables masking", () => shortClip.Masking, () => Is.True);
++            AddAssert("native hold note skips sliding sample", () => normalHold.ChildrenOfType<PausableSkinnableSound>().Any(), () => Is.False);
++            AddAssert("converted hold note creates sliding sample", () => convertedHold.ChildrenOfType<PausableSkinnableSound>().Any(), () => Is.True);
++
++            AddAssert("body texture matches skin version", () =>
++            {
++                var bodyPiece = normalHold.ChildrenOfType<LegacyBodyPiece>().Single();
++                var sprite = bodyPiece.ChildrenOfType<Sprite>().First();
++                return sprite.Texture.WrapModeS == WrapMode.ClampToEdge
++                       && sprite.Texture.WrapModeT == WrapMode.ClampToEdge
++                       && sprite.TextureRelativeSizeAxes == (oldSkin ? Axes.Both : Axes.X)
++                       && sprite.TextureRectangle.Height == (oldSkin ? 1 : 32800);
++            });
++
++            if (oldSkin)
++            {
++                AddAssert("unheld animation stays on its first frame", () =>
++                    normalHold.ChildrenOfType<LegacyBodyPiece>().Single().ChildrenOfType<TextureAnimation>().Single().PlaybackPosition, () => Is.Zero);
++            }
++
++            AddStep("advance clock to head start time", () => clock.CurrentTime = 1000);
++
++            AddStep("hit normal hold note head", () =>
++            {
++                var state = GetContainingInputManager()!.CurrentState;
++                normalHold.OnPressed(new KeyBindingPressEvent<ManiaAction>(state, ManiaAction.Key1));
++                shortHold.OnPressed(new KeyBindingPressEvent<ManiaAction>(state, ManiaAction.Key2));
++                shortHold.OnReleased(new KeyBindingReleaseEvent<ManiaAction>(state, ManiaAction.Key2));
++                Assert.That(shortHold.Tail.IsHit, Is.True);
++            });
++
++            AddAssert("head judged as hit", () => normalHold.Head.IsHit, () => Is.True);
++
++            AddStep("advance mid-hold", () => clock.CurrentTime = 1200);
++            AddAssert("held note enables masking", () => normalClip.Masking, () => Is.True);
++
++            AddAssert("head stays on the hit target while the tail scrolls", () =>
++            {
++                float headEdge = direction == ScrollingDirection.Down ? normalHold.Head.DrawHeight : 0;
++                float tailEdge = direction == ScrollingDirection.Down ? normalHold.Tail.DrawHeight : 0;
++                float head = normalHold.ToLocalSpace(normalHold.Head.ToScreenSpace(new Vector2(0, headEdge))).Y;
++                float tail = normalHold.ToLocalSpace(normalHold.Tail.ToScreenSpace(new Vector2(0, tailEdge))).Y;
++                float origin = direction == ScrollingDirection.Down ? normalHold.DrawHeight : 0;
++                return Math.Abs(head - origin + normalHold.Y) < 0.01 && Math.Abs(tail - (normalHold.DrawHeight - origin)) < 0.01;
++            });
++
++            AddStep("rewind before start time", () => clock.CurrentTime = 800);
++            AddAssert("rewound unheld note disables masking again", () => normalClip.Masking, () => Is.False);
++        }
++
++        [Test]
++        public void TestSharedColumnLegacyHoldLightLifecycle()
++        {
++            Column column = null!;
++            object owner1 = new object();
++            object owner2 = new object();
++            SwappableSkinContainer skinContainer = null!;
++
++            AddStep("setup column with legacy skin", () =>
++            {
++                var beatmap = new ManiaBeatmap(new StageDefinition(4))
++                {
++                    BeatmapInfo = { Ruleset = new ManiaRuleset().RulesetInfo }
++                };
++                var ruleset = new ManiaRuleset();
++
++                Child = skinContainer = new SwappableSkinContainer(new DefaultLegacySkin(skinManager))
++                {
++                    RelativeSizeAxes = Axes.Both,
++                    Child = new RulesetSkinProvidingContainer(ruleset, beatmap, null)
++                    {
++                        RelativeSizeAxes = Axes.Both,
++                        Child = new TestScrollingContainer
++                        {
++                            RelativeSizeAxes = Axes.Both,
++                            Child = column = new Column(0, false)
++                            {
++                                Action = { Value = ManiaAction.Key1 }
++                            }
++                        }
++                    }
++                };
++            });
++
++            int baselineTopLevelCount = 0;
++
++            AddUntilStep("column loaded", () => column.IsLoaded);
++            AddStep("record baseline top-level count", () => baselineTopLevelCount = column.TopLevelContainer.Count);
++            AddAssert("hold light created lazily (only explosions proxy before hold)", () => baselineTopLevelCount, () => Is.EqualTo(1));
++
++            AddStep("activate owner1", () => column.SetLegacyHoldLight(owner1, true));
++            AddAssert("single shared light attached", () => column.TopLevelContainer.Count, () => Is.EqualTo(baselineTopLevelCount + 1));
++
++            AddStep("activate owner2 while owner1 active", () => column.SetLegacyHoldLight(owner2, true));
++            AddAssert("still single shared light", () => column.TopLevelContainer.Count, () => Is.EqualTo(baselineTopLevelCount + 1));
++
++            AddStep("deactivate owner1 (owner2 still active)", () => column.SetLegacyHoldLight(owner1, false));
++            AddWaitStep("wait past fadeout duration", 5);
++            AddAssert("light remains attached while owner2 active", () => column.TopLevelContainer.Count, () => Is.EqualTo(baselineTopLevelCount + 1));
++
++            AddStep("deactivate owner2", () => column.SetLegacyHoldLight(owner2, false));
++            AddUntilStep("light detaches after last owner releases", () => column.TopLevelContainer.Count == baselineTopLevelCount);
++
++            AddStep("reactivate owner1 then swap skin", () =>
++            {
++                column.SetLegacyHoldLight(owner1, true);
++                skinContainer.Swap(new DefaultLegacySkin(skinManager));
++            });
++            AddAssert("light cleared on skin change", () => column.TopLevelContainer.Count, () => Is.EqualTo(baselineTopLevelCount));
++        }
++
++        [Test]
++        public void TestDefaultBodyPieceReusesForegroundOnRecycle()
++        {
++            DefaultBodyPiece bodyPiece = null!;
++            Drawable? foregroundBefore = null;
++
++            AddStep("create default body piece", () =>
++            {
++                Child = bodyPiece = new DefaultBodyPiece
++                {
++                    Size = new Vector2(50, 200),
++                };
++            });
++
++            AddUntilStep("body piece loaded", () => bodyPiece.IsLoaded);
++            AddStep("capture foreground and recycle", () =>
++            {
++                foregroundBefore = bodyPiece.ChildrenOfType<BufferedContainer>().FirstOrDefault();
++                bodyPiece.Recycle();
++            });
++
++            AddAssert("same foreground buffered container reused after Recycle", () =>
++                foregroundBefore != null && ReferenceEquals(foregroundBefore, bodyPiece.ChildrenOfType<BufferedContainer>().FirstOrDefault()));
++        }
++
++        [Test]
++        public void TestSequentialScrollAlgorithmCacheParity()
++        {
++            var controlPoints = new BindableList<MultiplierControlPoint>
++            {
++                new MultiplierControlPoint(0) { TimingPoint = new TimingControlPoint { BeatLength = 500 }, EffectPoint = new EffectControlPoint { ScrollSpeed = 1.0 } },
++                new MultiplierControlPoint(1000) { TimingPoint = new TimingControlPoint { BeatLength = 400 }, EffectPoint = new EffectControlPoint { ScrollSpeed = 1.5 } },
++                new MultiplierControlPoint(2500) { TimingPoint = new TimingControlPoint { BeatLength = 600 }, EffectPoint = new EffectControlPoint { ScrollSpeed = 0.75 } },
++                new MultiplierControlPoint(4000) { TimingPoint = new TimingControlPoint { BeatLength = 500 }, EffectPoint = new EffectControlPoint { ScrollSpeed = 2.0 } },
++            };
++
++            var empty = new SequentialScrollAlgorithm([]);
++            Assert.That(empty.TimeAt(empty.PositionAt(1250, 500, 1000, 768), 500, 1000, 768), Is.EqualTo(1250));
++
++            var cached = new SequentialScrollAlgorithm(controlPoints);
++            var reference = new SequentialScrollAlgorithm(controlPoints);
++
++            double[] queryTimes = { -500, 0, 500, 1000, 1250, 2499, 2500, 3100, 4000, 5500, 1250, 500 };
++
++            foreach (double currentTime in queryTimes)
++            {
++                foreach (double objTime in queryTimes)
++                {
++                    double timeRange = currentTime < 2500 ? 1000 : 1500;
++                    reference.Reset();
++                    float posCached = cached.PositionAt(objTime, currentTime, timeRange, 768);
++                    float posRef = reference.PositionAt(objTime, currentTime, timeRange, 768);
++                    Assert.That(posCached, Is.EqualTo(posRef).Within(1e-4f));
++                }
++            }
++        }
++
++        [Test]
++        public void TestHitObjectContainerZeroAllocOrderHelpers()
++        {
++            var container = new HitObjectContainer();
++            var h1 = new TestDrawableHitObject(new HoldNote { StartTime = 1000, Duration = 200 });
++            var h2 = new TestDrawableHitObject(new Note { StartTime = 1000 });
++            var h3 = new TestDrawableHitObject(new Note { StartTime = 1500 });
++
++            AddStep("add hit objects out of order", () =>
++            {
++                Child = new Container
++                {
++                    Clock = new FramedClock(new ManualClock { CurrentTime = 1000 }),
++                    Child = container,
++                };
++                container.Add(h3);
++                container.Add(h1);
++                container.Add(h2);
++            });
++
++            AddUntilStep("all alive", () => container.AliveObjects.Count() == 3);
++
++            AddAssert("GetNextAliveObject matches OrderBy(StartTime) sequence", () =>
++            {
++                var ordered = container.AliveObjects.ToList();
++                return ReferenceEquals(container.GetNextAliveObject(ordered[0]), ordered[1])
++                       && ReferenceEquals(container.GetNextAliveObject(ordered[1]), ordered[2])
++                       && container.GetNextAliveObject(ordered[2]) == null;
++            });
++
++            AddAssert("CollectAliveObjectsEndingBefore matches AliveObjects.TakeWhile across boundaries", () =>
++            {
++                var results = new List<DrawableHitObject>();
++
++                foreach (double targetTime in new[] { 900.0, 1000.0, 1199.0, 1200.0, 1201.0, 1500.0, 1501.0 })
++                {
++                    var expected = container.AliveObjects.TakeWhile(h => h.HitObject.GetEndTime() < targetTime).ToList();
++                    container.CollectAliveObjectsEndingBefore(targetTime, results);
++
++                    if (!results.SequenceEqual(expected))
++                        return false;
++                }
++
++                return true;
++            });
++        }
++
++        private class AnimatedLegacySkin : DefaultLegacySkin
++        {
++            public AnimatedLegacySkin(IStorageResourceProvider resources)
++                : base(resources)
++            {
++                using var stream = new MemoryStream("[General]\nVersion: 2.4\n"u8.ToArray());
++                ParseConfigurationStream(new LegacySkinDecoder(), stream);
++            }
++
++            public override Texture? GetTexture(string componentName, WrapMode wrapModeS, WrapMode wrapModeT)
++                => base.GetTexture(componentName is "mania-note1L-0" or "mania-note1L-1" ? "mania-note1" : componentName, wrapModeS, wrapModeT);
++        }
++
++        private partial class TestDrawableHitObject : DrawableHitObject
++        {
++            public TestDrawableHitObject(HitObject hitObject)
++                : base(hitObject)
++            {
++            }
++
++            protected override double InitialLifetimeOffset => 1000;
++
++            protected override void UpdateInitialTransforms()
++            {
++                base.UpdateInitialTransforms();
++                LifetimeStart = double.NegativeInfinity;
++                LifetimeEnd = double.PositiveInfinity;
++            }
++        }
++
++        private partial class TestScrollingContainer : Container, IScrollingInfo
++        {
++            public IBindable<ScrollingDirection> Direction { get; } = new Bindable<ScrollingDirection>(ScrollingDirection.Down);
++            public IBindable<double> TimeRange { get; } = new Bindable<double>(1000);
++            public IBindable<IScrollAlgorithm> Algorithm { get; } = new Bindable<IScrollAlgorithm>(new ConstantScrollAlgorithm());
++
++            private readonly StageDefinition stageDefinition = new StageDefinition(4);
++
++            protected override IReadOnlyDependencyContainer CreateChildDependencies(IReadOnlyDependencyContainer parent)
++            {
++                var deps = new DependencyContainer(base.CreateChildDependencies(parent));
++                deps.CacheAs<IScrollingInfo>(this);
++                deps.Cache(stageDefinition);
++                return deps;
++            }
++        }
++
++        private partial class IsolatedSkinProvidingContainer : SkinProvidingContainer
++        {
++            protected override bool AllowFallingBackToParent => false;
++
++            public IsolatedSkinProvidingContainer(ISkin? skin)
++                : base(skin)
++            {
++            }
++        }
++
++        private partial class SwappableSkinContainer : SkinProvidingContainer
++        {
++            protected override bool AllowFallingBackToParent => false;
++
++            public SwappableSkinContainer(ISkin skin)
++                : base(skin)
++            {
++            }
++
++            public void Swap(ISkin skin)
++            {
++                SetSources(new[] { skin });
++                TriggerSourceChanged();
++            }
++        }
++    }
++}
+diff --git a/osu.Game.Rulesets.Mania/Objects/Drawables/DrawableHoldNote.cs b/osu.Game.Rulesets.Mania/Objects/Drawables/DrawableHoldNote.cs
+index d85ef4a85f..478a4714d8 100644
+--- a/osu.Game.Rulesets.Mania/Objects/Drawables/DrawableHoldNote.cs
++++ b/osu.Game.Rulesets.Mania/Objects/Drawables/DrawableHoldNote.cs
+@@ -3,6 +3,7 @@
+ 
+ #nullable disable
+ 
++using System;
+ using System.Linq;
+ using osu.Framework.Allocation;
+ using osu.Framework.Bindables;
+@@ -20,7 +21,6 @@
+ using osu.Game.Rulesets.UI.Scrolling;
+ using osu.Game.Screens.Play;
+ using osu.Game.Skinning;
+-using osuTK;
+ 
+ namespace osu.Game.Rulesets.Mania.Objects.Drawables
+ {
+@@ -46,28 +46,29 @@ public partial class DrawableHoldNote : DrawableManiaHitObject<HoldNote>, IKeyBi
+ 
+         private readonly Bindable<double?> missingStartTime = new Bindable<double?>();
+ 
+-        public DrawableHoldNoteHead Head => headContainer.Child;
+-        public DrawableHoldNoteTail Tail => tailContainer.Child;
+-        public DrawableHoldNoteBody Body => bodyContainer.Child;
++        public DrawableHoldNoteHead Head { get; private set; }
++        public DrawableHoldNoteTail Tail { get; private set; }
++        public DrawableHoldNoteBody Body { get; private set; }
+ 
+         private Container<DrawableHoldNoteHead> headContainer;
+         private Container<DrawableHoldNoteTail> tailContainer;
+-        private Container<DrawableHoldNoteBody> bodyContainer;
+ 
+         private PausableSkinnableSound slidingSample;
+ 
+         /// <summary>
+-        /// Contains the size of the hold note covering the whole head/tail bounds. The size of this container changes as the hold note is being pressed.
++        /// Clips the body and tail as the hold note is being held.
++        /// Masking is enabled dynamically only when clipping is required.
+         /// </summary>
+-        private Container sizingContainer;
+-
+-        /// <summary>
+-        /// Contains the contents of the hold note that should be masked as the hold note is being pressed. Follows changes in the size of <see cref="sizingContainer"/>.
+-        /// </summary>
+-        private Container maskingContainer;
++        private Container clipContainer;
+ 
+         private SkinnableDrawable bodyPiece;
+ 
++        private float sizingRatio = 1;
++        private float lastLayoutDrawHeight = float.NaN;
++        private float lastLayoutHeadHeight = float.NaN;
++        private float lastLayoutTailHeight = float.NaN;
++        private float lastLayoutSizingRatio = float.NaN;
++
+         public DrawableHoldNote()
+             : this(null)
+         {
+@@ -81,47 +82,27 @@ public DrawableHoldNote(HoldNote hitObject)
+         [BackgroundDependencyLoader]
+         private void load()
+         {
+-            Container maskedContents;
+-
+             AddRangeInternal(new Drawable[]
+             {
+-                sizingContainer = new Container
++                clipContainer = new Container
+                 {
+-                    RelativeSizeAxes = Axes.Both,
++                    RelativeSizeAxes = Axes.X,
+                     Children = new Drawable[]
+                     {
+-                        maskingContainer = new Container
++                        bodyPiece = new SkinnableDrawable(new ManiaSkinComponentLookup(ManiaSkinComponents.HoldNoteBody), _ => new DefaultBodyPiece
+                         {
+                             RelativeSizeAxes = Axes.Both,
+-                            Child = maskedContents = new Container
+-                            {
+-                                RelativeSizeAxes = Axes.Both,
+-                                Masking = true,
+-                            }
++                        })
++                        {
++                            RelativeSizeAxes = Axes.X
++                        },
++                        tailContainer = new Container<DrawableHoldNoteTail>
++                        {
++                            RelativeSizeAxes = Axes.X
+                         },
+-                        headContainer = new Container<DrawableHoldNoteHead> { RelativeSizeAxes = Axes.Both }
+                     }
+                 },
+-                bodyContainer = new Container<DrawableHoldNoteBody> { RelativeSizeAxes = Axes.Both },
+-                bodyPiece = new SkinnableDrawable(new ManiaSkinComponentLookup(ManiaSkinComponents.HoldNoteBody), _ => new DefaultBodyPiece
+-                {
+-                    RelativeSizeAxes = Axes.Both,
+-                })
+-                {
+-                    RelativeSizeAxes = Axes.X
+-                },
+-                tailContainer = new Container<DrawableHoldNoteTail> { RelativeSizeAxes = Axes.Both },
+-                slidingSample = new PausableSkinnableSound
+-                {
+-                    Looping = true,
+-                    MinimumSampleVolume = MINIMUM_SAMPLE_VOLUME,
+-                }
+-            });
+-
+-            maskedContents.AddRange(new[]
+-            {
+-                bodyPiece.CreateProxy(),
+-                tailContainer.CreateProxy(),
++                headContainer = new Container<DrawableHoldNoteHead> { RelativeSizeAxes = Axes.Both },
+             });
+         }
+ 
+@@ -136,7 +117,9 @@ protected override void OnApply()
+         {
+             base.OnApply();
+ 
+-            sizingContainer.Size = Vector2.One;
++            sizingRatio = 1;
++            clipContainer.Masking = false;
++            invalidateLayout();
+         }
+ 
+         protected override void AddNestedHitObject(DrawableHitObject hitObject)
+@@ -146,15 +129,18 @@ protected override void AddNestedHitObject(DrawableHitObject hitObject)
+             switch (hitObject)
+             {
+                 case DrawableHoldNoteHead head:
++                    Head = head;
+                     headContainer.Child = head;
+                     break;
+ 
+                 case DrawableHoldNoteTail tail:
++                    Tail = tail;
+                     tailContainer.Child = tail;
+                     break;
+ 
+                 case DrawableHoldNoteBody body:
+-                    bodyContainer.Child = body;
++                    Body = body;
++                    AddInternal(body);
+                     break;
+             }
+         }
+@@ -164,7 +150,14 @@ protected override void ClearNestedHitObjects()
+             base.ClearNestedHitObjects();
+             headContainer.Clear(false);
+             tailContainer.Clear(false);
+-            bodyContainer.Clear(false);
++            Head = null;
++            Tail = null;
++
++            if (Body != null)
++            {
++                RemoveInternal(Body, false);
++                Body = null;
++            }
+         }
+ 
+         protected override DrawableHitObject CreateNestedHitObject(HitObject hitObject)
+@@ -190,16 +183,24 @@ protected override void OnDirectionChanged(ValueChangedEvent<ScrollingDirection>
+ 
+             if (e.NewValue == ScrollingDirection.Up)
+             {
+-                bodyPiece.Anchor = bodyPiece.Origin = Anchor.TopLeft;
+-                sizingContainer.Anchor = sizingContainer.Origin = Anchor.BottomLeft;
++                clipContainer.Anchor = clipContainer.Origin = Anchor.BottomLeft;
++                bodyPiece.Anchor = bodyPiece.Origin = Anchor.BottomLeft;
++                tailContainer.Anchor = tailContainer.Origin = Anchor.BottomLeft;
++                headContainer.Anchor = headContainer.Origin = Anchor.TopLeft;
+             }
+             else
+             {
+-                bodyPiece.Anchor = bodyPiece.Origin = Anchor.BottomLeft;
+-                sizingContainer.Anchor = sizingContainer.Origin = Anchor.TopLeft;
++                clipContainer.Anchor = clipContainer.Origin = Anchor.TopLeft;
++                bodyPiece.Anchor = bodyPiece.Origin = Anchor.TopLeft;
++                tailContainer.Anchor = tailContainer.Origin = Anchor.TopLeft;
++                headContainer.Anchor = headContainer.Origin = Anchor.BottomLeft;
+             }
++
++            invalidateLayout();
+         }
+ 
++        private void invalidateLayout() => lastLayoutDrawHeight = float.NaN;
++
+         public override void PlaySamples()
+         {
+             // Samples are played by the head/tail notes.
+@@ -209,11 +210,8 @@ public override void OnKilled()
+         {
+             base.OnKilled();
+ 
+-            // flush the final state of holding on kill.
+-            // this matters because some skin implementations like legacy skin
+-            // insert drawables in the hierarchy that are not a child of this DHO
+-            // (see `LegacyBodyPiece` and related machinations with `lightContainer` being added at column level)
+-            isHolding.Value = Result.IsHolding(Time.Current);
++            // The column light and looping samples must stop even when a held note leaves the playfield.
++            isHolding.Value = false;
+             missingStartTime.Value = null;
+             (bodyPiece.Drawable as IHoldNoteBody)?.Recycle();
+         }
+@@ -222,6 +220,9 @@ protected override void Update()
+         {
+             base.Update();
+ 
++            if (missingStartTime.Value > Time.Current)
++                missingStartTime.Value = null;
++
+             if (Head.Judged && !Head.IsHit)
+                 missingStartTime.Value ??= Head.Result.TimeAbsolute;
+             if (Body.HasHoldBreak)
+@@ -231,44 +232,55 @@ protected override void Update()
+ 
+             isHolding.Value = Result.IsHolding(Time.Current);
+ 
+-            // Pad the full size container so its contents (i.e. the masking container) reach under the tail.
+-            // This is required for the tail to not be masked away, since it lies outside the bounds of the hold note.
+-            sizingContainer.Padding = new MarginPadding
+-            {
+-                Top = Direction.Value == ScrollingDirection.Down ? -Tail.Height : 0,
+-                Bottom = Direction.Value == ScrollingDirection.Up ? -Tail.Height : 0,
+-            };
+-
+-            // Pad the masking container to the starting position of the body piece (half-way under the head).
+-            // This is required to make the body start getting masked immediately as soon as the note is held.
+-            maskingContainer.Padding = new MarginPadding
+-            {
+-                Top = Direction.Value == ScrollingDirection.Up ? Head.Height / 2 : 0,
+-                Bottom = Direction.Value == ScrollingDirection.Down ? Head.Height / 2 : 0,
+-            };
+-
+-            // Position and resize the body to lie half-way under the head and the tail notes.
+-            // The rationale for this is account for heads/tails with corner radius.
+-            bodyPiece.Y = (Direction.Value == ScrollingDirection.Up ? 1 : -1) * Head.Height / 2;
+-            bodyPiece.Height = DrawHeight - Head.Height / 2 + Tail.Height / 2;
++            var direction = Direction.Value;
++            float drawHeight = DrawHeight;
+ 
+             if (Time.Current >= HitObject.StartTime)
+             {
+-                // As the note is being held, adjust the size of the sizing container. This has two effects:
+-                // 1. The contained masking container will mask the body and ticks.
+-                // 2. The head note will move along with the new "head position" in the container.
+-                //
++                // As the note is being held, shrink the clip region and advance the head along the hold note.
+                 // As per stable, this should not apply for early hits, waiting until the object starts to touch the
+                 // judgement area first.
+-                if (Head.IsHit && !Result.DroppedHoldAfter(HitObject.StartTime) && DrawHeight > 0)
++                if (Head.IsHit && !Result.DroppedHoldAfter(HitObject.StartTime) && drawHeight > 0)
+                 {
+                     // How far past the hit target this hold note is.
+-                    float yOffset = Direction.Value == ScrollingDirection.Up ? -Y : Y;
+-                    sizingContainer.Height = 1 - yOffset / DrawHeight;
++                    float yOffset = direction == ScrollingDirection.Up ? -Y : Y;
++                    sizingRatio = 1 - yOffset / drawHeight;
+                 }
+             }
+             else
+-                sizingContainer.Height = 1;
++                sizingRatio = 1;
++
++            float headHeight = Head.Height;
++            float tailHeight = Tail.Height;
++
++            if (drawHeight != lastLayoutDrawHeight
++                || headHeight != lastLayoutHeadHeight
++                || tailHeight != lastLayoutTailHeight
++                || sizingRatio != lastLayoutSizingRatio)
++            {
++                lastLayoutDrawHeight = drawHeight;
++                lastLayoutHeadHeight = headHeight;
++                lastLayoutTailHeight = tailHeight;
++                lastLayoutSizingRatio = sizingRatio;
++
++                int sign = direction == ScrollingDirection.Up ? 1 : -1;
++
++                // Clip body and tail from half-way under the head down to the outer edge of the tail.
++                clipContainer.Y = sign * tailHeight;
++                clipContainer.Height = Math.Max(0, sizingRatio * drawHeight + tailHeight - headHeight / 2);
++                clipContainer.Masking = sizingRatio < 1 || drawHeight < headHeight / 2;
++
++                // Position and resize the body to lie half-way under the head and the tail notes.
++                // Anchored to the tail-facing edge of clipContainer so shrinking clipContainer clips from the head end.
++                bodyPiece.Y = -sign * tailHeight / 2;
++                bodyPiece.Height = Math.Max(0, drawHeight - headHeight / 2 + tailHeight / 2);
++
++                // Restore the hold note's [0, drawHeight] space for the nested tail note.
++                tailContainer.Y = -sign * tailHeight;
++                tailContainer.Height = drawHeight;
++
++                headContainer.Y = sign * drawHeight * (1 - sizingRatio);
++            }
+         }
+ 
+         protected override JudgementResult CreateResult(Judgement judgement) => new HoldNoteJudgementResult(HitObject, judgement);
+@@ -365,6 +377,17 @@ public void OnReleased(KeyBindingReleaseEvent<ManiaAction> e)
+         protected override void LoadSamples()
+         {
+             // Note: base.LoadSamples() isn't called since the slider plays the tail's hitsounds for the time being.
++            if (!HitObject.PlaySlidingSamples)
++                return;
++
++            if (slidingSample == null)
++            {
++                AddInternal(slidingSample = new PausableSkinnableSound
++                {
++                    Looping = true,
++                    MinimumSampleVolume = MINIMUM_SAMPLE_VOLUME,
++                });
++            }
+ 
+             slidingSample.Samples = HitObject.CreateSlidingSamples().Cast<ISampleInfo>().ToArray();
+         }
+@@ -385,7 +408,9 @@ private void updateSlidingSample(ValueChangedEvent<bool> tracking)
+ 
+         protected override void OnFree()
+         {
+-            slidingSample.ClearSamples();
++            isHolding.Value = false;
++            missingStartTime.Value = null;
++            slidingSample?.ClearSamples();
+             base.OnFree();
+         }
+     }
+diff --git a/osu.Game.Rulesets.Mania/Objects/Drawables/DrawableHoldNoteHead.cs b/osu.Game.Rulesets.Mania/Objects/Drawables/DrawableHoldNoteHead.cs
+index bd70094e9d..c050b62df3 100644
+--- a/osu.Game.Rulesets.Mania/Objects/Drawables/DrawableHoldNoteHead.cs
++++ b/osu.Game.Rulesets.Mania/Objects/Drawables/DrawableHoldNoteHead.cs
+@@ -64,6 +64,8 @@ protected override void UpdateHitStateTransforms(ArmedState state)
+             LifetimeEnd = double.PositiveInfinity;
+         }
+ 
++        public override bool HandleNonPositionalInput => false;
++
+         public override bool OnPressed(KeyBindingPressEvent<ManiaAction> e) => false; // Handled by the hold note
+ 
+         public override void OnReleased(KeyBindingReleaseEvent<ManiaAction> e)
+diff --git a/osu.Game.Rulesets.Mania/Objects/Drawables/DrawableHoldNoteTail.cs b/osu.Game.Rulesets.Mania/Objects/Drawables/DrawableHoldNoteTail.cs
+index f435fcacb3..e8475a2aa1 100644
+--- a/osu.Game.Rulesets.Mania/Objects/Drawables/DrawableHoldNoteTail.cs
++++ b/osu.Game.Rulesets.Mania/Objects/Drawables/DrawableHoldNoteTail.cs
+@@ -70,6 +70,8 @@ protected override HitResult GetCappedResult(HitResult result)
+             return result;
+         }
+ 
++        public override bool HandleNonPositionalInput => false;
++
+         public override bool OnPressed(KeyBindingPressEvent<ManiaAction> e) => false; // Handled by the hold note
+ 
+         public override void OnReleased(KeyBindingReleaseEvent<ManiaAction> e)
+diff --git a/osu.Game.Rulesets.Mania/Skinning/Default/DefaultBodyPiece.cs b/osu.Game.Rulesets.Mania/Skinning/Default/DefaultBodyPiece.cs
+index 67792e9027..c0e13faf6f 100644
+--- a/osu.Game.Rulesets.Mania/Skinning/Default/DefaultBodyPiece.cs
++++ b/osu.Game.Rulesets.Mania/Skinning/Default/DefaultBodyPiece.cs
+@@ -54,7 +54,16 @@ private void load(DrawableHitObject? drawableObject)
+             Recycle();
+         }
+ 
+-        public void Recycle() => foregroundContainer.Child = CreateForeground();
++        public void Recycle()
++        {
++            if (foregroundContainer.Count == 1 && foregroundContainer[0] is ForegroundPiece existingForeground)
++            {
++                existingForeground.Reset();
++                return;
++            }
++
++            foregroundContainer.Child = CreateForeground();
++        }
+ 
+         protected virtual Drawable CreateForeground() => new ForegroundPiece
+         {
+@@ -121,6 +130,14 @@ private void load()
+                 IsHitting.BindValueChanged(_ => onAccentChanged(new ValueChangedEvent<Color4>(AccentColour.Value, AccentColour.Value)), true);
+             }
+ 
++            public void Reset()
++            {
++                if (!IsLoaded)
++                    return;
++
++                onAccentChanged(new ValueChangedEvent<Color4>(AccentColour.Value, AccentColour.Value));
++            }
++
+             private void onAccentChanged(ValueChangedEvent<Color4> accent)
+             {
+                 foregroundBuffer.Colour = accent.NewValue.Opacity(0.5f);
+diff --git a/osu.Game.Rulesets.Mania/Skinning/Legacy/LegacyBodyPiece.cs b/osu.Game.Rulesets.Mania/Skinning/Legacy/LegacyBodyPiece.cs
+index 74caf0d8ef..c5f1b666a2 100644
+--- a/osu.Game.Rulesets.Mania/Skinning/Legacy/LegacyBodyPiece.cs
++++ b/osu.Game.Rulesets.Mania/Skinning/Legacy/LegacyBodyPiece.cs
+@@ -8,10 +8,12 @@
+ using osu.Framework.Extensions.ObjectExtensions;
+ using osu.Framework.Graphics;
+ using osu.Framework.Graphics.Animations;
++using osu.Framework.Graphics.Primitives;
+ using osu.Framework.Graphics.Sprites;
+ using osu.Framework.Graphics.Textures;
+ using osu.Framework.Testing;
+ using osu.Game.Rulesets.Mania.Objects.Drawables;
++using osu.Game.Rulesets.Mania.Skinning.Default;
+ using osu.Game.Rulesets.Objects.Drawables;
+ using osu.Game.Rulesets.UI.Scrolling;
+ using osu.Game.Skinning;
+@@ -19,7 +21,7 @@
+ 
+ namespace osu.Game.Rulesets.Mania.Skinning.Legacy
+ {
+-    public partial class LegacyBodyPiece : LegacyManiaColumnElement
++    public partial class LegacyBodyPiece : LegacyManiaColumnElement, IHoldNoteBody
+     {
+         private DrawableHoldNote holdNote = null!;
+ 
+@@ -28,9 +30,10 @@ public partial class LegacyBodyPiece : LegacyManiaColumnElement
+         private readonly IBindable<double?> missingStartTime = new Bindable<double?>();
+ 
+         private Drawable? bodySprite;
+-        private Drawable? lightContainer;
+-        private Drawable? light;
++        private const float legacy_body_height = 32800;
++        private Sprite? scaledBodySprite;
+         private LegacyManiaSkinConfiguration.LegacyNoteBodyStyle? bodyStyle;
++        private bool holdingLight;
+ 
+         public LegacyBodyPiece()
+         {
+@@ -45,62 +48,47 @@ private void load(ISkinSource skin, IScrollingInfo scrollingInfo, DrawableHitObj
+             string imageName = GetColumnSkinConfig<string>(skin, LegacyManiaSkinConfigurationLookups.HoldNoteBodyImage)?.Value
+                                ?? $"mania-note{FallbackColumnIndex}L";
+ 
+-            string lightImage = GetColumnSkinConfig<string>(skin, LegacyManiaSkinConfigurationLookups.HoldNoteLightImage)?.Value
+-                                ?? "lightingL";
+-
+-            float lightScale = GetColumnSkinConfig<float>(skin, LegacyManiaSkinConfigurationLookups.HoldNoteLightScale)?.Value
+-                               ?? 1;
+-
+-            // Create a temporary animation to retrieve the number of frames, in an effort to calculate the intended frame length.
+-            // This animation is discarded and re-queried with the appropriate frame length afterwards.
+-            var tmp = skin.GetAnimation(lightImage, true, false);
+-            double frameLength = 0;
+-            if (tmp is IFramedAnimation tmpAnimation && tmpAnimation.FrameCount > 0)
+-                frameLength = Math.Max(1000 / 60.0, 170.0 / tmpAnimation.FrameCount);
+-
+-            light = skin.GetAnimation(lightImage, true, true, frameLength: frameLength)?.With(d =>
+-            {
+-                d.Origin = Anchor.Centre;
+-                d.Blending = BlendingParameters.Additive;
+-                d.Scale = new Vector2(lightScale);
+-            });
+-
+-            if (light != null)
+-            {
+-                lightContainer = new HitTargetInsetContainer
+-                {
+-                    Alpha = 0,
+-                    Child = light
+-                };
+-            }
+-
+             bodyStyle = skin.GetConfig<ManiaSkinConfigurationLookup, LegacyManiaSkinConfiguration.LegacyNoteBodyStyle>(new ManiaSkinConfigurationLookup(LegacyManiaSkinConfigurationLookups.NoteBodyStyle))?.Value;
+ 
+-            var wrapMode = bodyStyle == LegacyManiaSkinConfiguration.LegacyNoteBodyStyle.Stretch ? WrapMode.ClampToEdge : WrapMode.Repeat;
+-
+             direction.BindTo(scrollingInfo.Direction);
+             isHitting.BindTo(holdNote.IsHolding);
+             missingStartTime.BindTo(holdNote.MissingStartTime);
+ 
+-            bodySprite = skin.GetAnimation(imageName, wrapMode, wrapMode, true, true, frameLength: 30)?.With(d =>
+-            {
+-                if (d is TextureAnimation animation)
+-                    animation.IsPlaying = false;
++            // Load the light's textures now rather than on the first press.
++            Column.LoadLegacyHoldLight();
+ 
+-                d.Anchor = Anchor.TopCentre;
+-                d.RelativeSizeAxes = Axes.Both;
+-                d.Size = Vector2.One;
+-                // Todo: Wrap?
+-            });
++            var textures = skin.GetTextures(imageName, WrapMode.ClampToEdge, WrapMode.ClampToEdge, true, "-", null, out _);
++            if (textures.Length == 0)
++                return;
++
++            // A skinnable animation would seek to the hit object's start time on load and reuse.
++            // The hold body starts playing only when the player holds the note.
++            if (textures.Length > 1)
++            {
++                var animation = new TextureAnimation { DefaultFrameLength = 30, IsPlaying = false };
++                animation.AddFrames(textures);
++                bodySprite = animation;
++            }
++            else
++                bodySprite = new Sprite { Texture = textures[0] };
+ 
+-            if (bodySprite != null)
+-                InternalChild = bodySprite;
++            bodySprite.Origin = Anchor.TopCentre;
++            bodySprite.RelativeSizeAxes = Axes.Both;
++            bodySprite.Size = Vector2.One;
++            InternalChild = bodySprite;
+         }
+ 
+         protected override void LoadComplete()
+         {
+             base.LoadComplete();
+ 
++            if (bodyStyle != LegacyManiaSkinConfiguration.LegacyNoteBodyStyle.Stretch && bodySprite != null)
++            {
++                scaledBodySprite = bodySprite as Sprite ?? bodySprite.ChildrenOfType<Sprite>().Single();
++                scaledBodySprite.TextureRelativeSizeAxes = Axes.X;
++                scaledBodySprite.TextureRectangle = new RectangleF(0, 0, 1, legacy_body_height);
++            }
++
+             direction.BindValueChanged(onDirectionChanged, true);
+             isHitting.BindValueChanged(onIsHittingChanged, true);
+             missingStartTime.BindValueChanged(onMissingStartTimeChanged, true);
+@@ -108,58 +96,35 @@ protected override void LoadComplete()
+             holdNote.ApplyCustomUpdateState += onApplyCustomUpdateState;
+         }
+ 
+-        private void onIsHittingChanged(ValueChangedEvent<bool> isHitting)
+-        {
+-            if (bodySprite is TextureAnimation bodyAnimation)
+-                bodyAnimation.IsPlaying = isHitting.NewValue;
++        public void Recycle() => setHolding(false);
++
++        private void onIsHittingChanged(ValueChangedEvent<bool> hitting) => setHolding(hitting.NewValue);
+ 
+-            if (lightContainer == null)
++        private void setHolding(bool holding)
++        {
++            if (holdingLight == holding)
+                 return;
+ 
+-            if (isHitting.NewValue)
++            if (bodySprite is TextureAnimation animation)
+             {
+-                // Clear the fade out and, more importantly, the removal.
+-                lightContainer.ClearTransforms();
+-
+-                // Only add the container if the removal has taken place.
+-                if (lightContainer.Parent == null)
+-                    Column.TopLevelContainer.Add(lightContainer);
+-
+-                // The light must be seeked only after being loaded, otherwise a nullref occurs (https://github.com/ppy/osu-framework/issues/3847).
+-                if (light is TextureAnimation lightAnimation)
+-                    lightAnimation.GotoFrame(0);
++                animation.IsPlaying = holding;
+ 
+-                lightContainer.FadeIn(80);
+-            }
+-            else
+-            {
+-                lightContainer.FadeOut(120)
+-                              .OnComplete(d => Column.TopLevelContainer.Remove(d, false));
++                if (!holding)
++                    animation.GotoFrame(0);
+             }
++
++            holdingLight = holding;
++            Column.SetLegacyHoldLight(this, holding);
+         }
+ 
+         private void onDirectionChanged(ValueChangedEvent<ScrollingDirection> direction)
+         {
+-            if (direction.NewValue == ScrollingDirection.Up)
+-            {
+-                if (bodySprite != null)
+-                {
+-                    bodySprite.Origin = Anchor.TopCentre;
+-                    bodySprite.Anchor = Anchor.BottomCentre; // needs to be flipped due to scale flip in Update.
+-                }
+-
+-                light?.Anchor = Anchor.TopCentre;
+-            }
+-            else
+-            {
+-                if (bodySprite != null)
+-                {
+-                    bodySprite.Origin = Anchor.TopCentre;
+-                    bodySprite.Anchor = Anchor.TopCentre;
+-                }
++            if (bodySprite == null)
++                return;
+ 
+-                light?.Anchor = Anchor.BottomCentre;
+-            }
++            bool up = direction.NewValue == ScrollingDirection.Up;
++            bodySprite.Anchor = up ? Anchor.BottomCentre : Anchor.TopCentre;
++            bodySprite.Scale = up ? new Vector2(1, -1) : Vector2.One;
+         }
+ 
+         private void onMissingStartTimeChanged(ValueChangedEvent<double?> startTime)
+@@ -181,36 +146,13 @@ protected override void Update()
+         {
+             base.Update();
+ 
+-            if (!isHitting.Value)
+-                (bodySprite as TextureAnimation)?.GotoFrame(0);
+-
+-            int scaleDirection = (direction.Value == ScrollingDirection.Down ? 1 : -1);
++            if (scaledBodySprite == null)
++                return;
+ 
+-            // here we go...
+-            switch (bodyStyle)
+-            {
+-                case LegacyManiaSkinConfiguration.LegacyNoteBodyStyle.Stretch:
+-                    // this is how lazer works by default. nothing required.
+-                    bodySprite?.Scale = new Vector2(1, scaleDirection);
+-                    break;
+-
+-                default:
+-                    // this is where things get a bit messed up.
+-                    // honestly there's three modes to handle here but they seem really pointless?
+-                    // let's wait to see if anyone actually uses them in skins.
+-                    if (bodySprite != null)
+-                    {
+-                        var sprite = bodySprite as Sprite ?? bodySprite.ChildrenOfType<Sprite>().Single();
+-
+-                        bodySprite.FillMode = FillMode.Stretch;
+-                        // i dunno this looks about right??
+-                        // the guard against zero draw height is intended for zero-length hold notes. yes, such cases have been spotted in the wild.
+-                        if (sprite.DrawHeight > 0)
+-                            bodySprite.Scale = new Vector2(1, scaleDirection * MathF.Max(1, 32800 / sprite.DrawHeight));
+-                    }
+-
+-                    break;
+-            }
++            // A body taller than the legacy texture height should display the entire texture once.
++            float height = MathF.Max(legacy_body_height, scaledBodySprite.DrawHeight);
++            if (height != scaledBodySprite.TextureRectangle.Height)
++                scaledBodySprite.TextureRectangle = new RectangleF(0, 0, 1, height);
+         }
+ 
+         protected override void Dispose(bool isDisposing)
+@@ -220,7 +162,11 @@ protected override void Dispose(bool isDisposing)
+             if (holdNote.IsNotNull())
+                 holdNote.ApplyCustomUpdateState -= onApplyCustomUpdateState;
+ 
+-            lightContainer?.Expire();
++            if (holdingLight && Column.IsNotNull())
++            {
++                holdingLight = false;
++                Column.ReleaseLegacyHoldLightFromDispose(this);
++            }
+         }
+     }
+ }
+diff --git a/osu.Game.Rulesets.Mania/Skinning/Legacy/LegacyNotePiece.cs b/osu.Game.Rulesets.Mania/Skinning/Legacy/LegacyNotePiece.cs
+index c9c655ef7d..52ae90268d 100644
+--- a/osu.Game.Rulesets.Mania/Skinning/Legacy/LegacyNotePiece.cs
++++ b/osu.Game.Rulesets.Mania/Skinning/Legacy/LegacyNotePiece.cs
+@@ -5,7 +5,6 @@
+ using osu.Framework.Bindables;
+ using osu.Framework.Graphics;
+ using osu.Framework.Graphics.Animations;
+-using osu.Framework.Graphics.Containers;
+ using osu.Framework.Graphics.Sprites;
+ using osu.Framework.Graphics.Textures;
+ using osu.Game.Rulesets.UI.Scrolling;
+@@ -18,12 +17,15 @@ public partial class LegacyNotePiece : LegacyManiaColumnElement
+     {
+         private readonly IBindable<ScrollingDirection> direction = new Bindable<ScrollingDirection>();
+ 
+-        private Container directionContainer = null!;
+-
+         private Drawable noteAnimation = null!;
+ 
+         private float? widthForNoteHeightScale;
+ 
++        private int directionSign = 1;
++        private float lastDrawWidth = float.NaN;
++        private float lastTextureDisplayWidth = float.NaN;
++        private int lastDirectionSign;
++
+         public LegacyNotePiece()
+         {
+             RelativeSizeAxes = Axes.X;
+@@ -35,13 +37,10 @@ private void load(ISkinSource skin, IScrollingInfo scrollingInfo)
+         {
+             widthForNoteHeightScale = skin.GetConfig<ManiaSkinConfigurationLookup, float>(new ManiaSkinConfigurationLookup(LegacyManiaSkinConfigurationLookups.WidthForNoteHeightScale))?.Value;
+ 
+-            InternalChild = directionContainer = new Container
+-            {
+-                Origin = Anchor.BottomCentre,
+-                RelativeSizeAxes = Axes.X,
+-                AutoSizeAxes = Axes.Y,
+-                Child = noteAnimation = GetAnimation(skin) ?? Empty()
+-            };
++            noteAnimation = GetAnimation(skin) ?? Empty();
++            noteAnimation.Origin = Anchor.BottomCentre;
++
++            InternalChild = noteAnimation;
+ 
+             direction.BindTo(scrollingInfo.Direction);
+             direction.BindValueChanged(OnDirectionChanged, true);
+@@ -58,24 +57,34 @@ protected override void Update()
+             else if (noteAnimation is TextureAnimation textureAnimation && textureAnimation.FrameCount > 0)
+                 texture = textureAnimation.CurrentFrame;
+ 
+-            if (texture != null)
+-            {
+-                float noteHeight = widthForNoteHeightScale ?? DrawWidth;
+-                noteAnimation.Scale = Vector2.Divide(new Vector2(DrawWidth, noteHeight), texture.DisplayWidth);
+-            }
++            if (texture == null || texture.DisplayWidth <= 0)
++                return;
++
++            float drawWidth = DrawWidth;
++            float displayWidth = texture.DisplayWidth;
++
++            if (drawWidth == lastDrawWidth && displayWidth == lastTextureDisplayWidth && directionSign == lastDirectionSign)
++                return;
++
++            lastDrawWidth = drawWidth;
++            lastTextureDisplayWidth = displayWidth;
++            lastDirectionSign = directionSign;
++
++            float noteHeight = widthForNoteHeightScale ?? drawWidth;
++            noteAnimation.Scale = new Vector2(drawWidth / displayWidth, directionSign * noteHeight / displayWidth);
+         }
+ 
+         protected virtual void OnDirectionChanged(ValueChangedEvent<ScrollingDirection> direction)
+         {
+             if (direction.NewValue == ScrollingDirection.Up)
+             {
+-                directionContainer.Anchor = Anchor.TopCentre;
+-                directionContainer.Scale = new Vector2(1, -1);
++                noteAnimation.Anchor = Anchor.TopCentre;
++                directionSign = -1;
+             }
+             else
+             {
+-                directionContainer.Anchor = Anchor.BottomCentre;
+-                directionContainer.Scale = Vector2.One;
++                noteAnimation.Anchor = Anchor.BottomCentre;
++                directionSign = 1;
+             }
+         }
+ 
+diff --git a/osu.Game.Rulesets.Mania/UI/Column.cs b/osu.Game.Rulesets.Mania/UI/Column.cs
+index dec30043f5..6dd5f67684 100644
+--- a/osu.Game.Rulesets.Mania/UI/Column.cs
++++ b/osu.Game.Rulesets.Mania/UI/Column.cs
+@@ -1,10 +1,14 @@
+ // Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
+ // See the LICENCE file in the repository root for full licence text.
+ 
++using System;
++using System.Collections.Generic;
++using System.Threading;
+ using osu.Framework.Allocation;
+ using osu.Framework.Bindables;
+ using osu.Framework.Extensions.ObjectExtensions;
+ using osu.Framework.Graphics;
++using osu.Framework.Graphics.Animations;
+ using osu.Framework.Graphics.Containers;
+ using osu.Framework.Graphics.Pooling;
+ using osu.Framework.Input.Bindings;
+@@ -16,6 +20,7 @@
+ using osu.Game.Rulesets.Mania.Objects;
+ using osu.Game.Rulesets.Mania.Objects.Drawables;
+ using osu.Game.Rulesets.Mania.Skinning;
++using osu.Game.Rulesets.Mania.Skinning.Legacy;
+ using osu.Game.Rulesets.Mania.UI.Components;
+ using osu.Game.Rulesets.Objects.Drawables;
+ using osu.Game.Rulesets.UI;
+@@ -63,6 +68,13 @@ public partial class Column : ScrollingPlayfield, IKeyBindingHandler<ManiaAction
+         private float leftColumnSpacing;
+         private float rightColumnSpacing;
+ 
++        private readonly Lock legacyHoldLightLock = new Lock();
++        private readonly HashSet<object> activeLegacyHoldLightOwners = new HashSet<object>();
++        private HitTargetInsetContainer? legacyHoldLightContainer;
++        private Drawable? legacyHoldLight;
++        private bool legacyHoldLightLoaded;
++        private int legacyHoldLightGeneration;
++
+         public Column(int index, bool isSpecial)
+         {
+             Index = index;
+@@ -124,10 +136,174 @@ private void load(GameHost host, ManiaRulesetConfigManager? rulesetConfig)
+ 
+             if (rulesetConfig != null)
+                 touchOverlay = rulesetConfig.GetBindable<bool>(ManiaRulesetSetting.TouchOverlay);
++
++            Direction.BindValueChanged(onScrollingDirectionChanged);
++        }
++
++        private void onScrollingDirectionChanged(ValueChangedEvent<ScrollingDirection> dir)
++        {
++            Drawable? light;
++
++            lock (legacyHoldLightLock)
++                light = legacyHoldLight;
++
++            if (light != null)
++                light.Anchor = dir.NewValue == ScrollingDirection.Up ? Anchor.TopCentre : Anchor.BottomCentre;
++        }
++
++        internal void ReleaseLegacyHoldLightFromDispose(object owner)
++        {
++            if (IsDisposed)
++                return;
++
++            Scheduler.Add(() => SetLegacyHoldLight(owner, false));
++        }
++
++        internal void SetLegacyHoldLight(object owner, bool active)
++        {
++            if (IsDisposed)
++                return;
++
++            if (active)
++            {
++                if (!activeLegacyHoldLightOwners.Add(owner) || activeLegacyHoldLightOwners.Count > 1)
++                    return;
++
++                // Reloads after a skin change, if no body piece has done so yet.
++                LoadLegacyHoldLight();
++
++                HitTargetInsetContainer? container;
++                Drawable? light;
++
++                lock (legacyHoldLightLock)
++                {
++                    container = legacyHoldLightContainer;
++                    light = legacyHoldLight;
++                }
++
++                if (container == null)
++                    return;
++
++                if (light != null)
++                    light.Anchor = Direction.Value == ScrollingDirection.Up ? Anchor.TopCentre : Anchor.BottomCentre;
++
++                // Clear any pending fade out and removal.
++                container.ClearTransforms();
++
++                if (container.Parent == null)
++                    TopLevelContainer.Add(container);
++
++                // The light must be seeked only after being loaded, otherwise a nullref occurs (https://github.com/ppy/osu-framework/issues/3847).
++                if (light is TextureAnimation lightAnimation && lightAnimation.IsLoaded)
++                    lightAnimation.GotoFrame(0);
++
++                container.FadeIn(80);
++            }
++            else
++            {
++                HitTargetInsetContainer? container;
++
++                lock (legacyHoldLightLock)
++                    container = legacyHoldLightContainer;
++
++                if (!activeLegacyHoldLightOwners.Remove(owner) || activeLegacyHoldLightOwners.Count > 0 || container == null)
++                    return;
++
++                container.FadeOut(120)
++                         .OnComplete(d => TopLevelContainer.Remove(d, false));
++            }
++        }
++
++        /// <summary>
++        /// Creates the hold light shared by this column's legacy hold notes, without adding it to the hierarchy.
++        /// Safe to call from background load threads.
++        /// </summary>
++        internal void LoadLegacyHoldLight()
++        {
++            int generation;
++
++            lock (legacyHoldLightLock)
++            {
++                if (legacyHoldLightLoaded || IsDisposed)
++                    return;
++
++                generation = legacyHoldLightGeneration;
++            }
++
++            string lightImage = skin.GetManiaSkinConfig<string>(LegacyManiaSkinConfigurationLookups.HoldNoteLightImage, Index)?.Value
++                                ?? "lightingL";
++
++            float lightScale = skin.GetManiaSkinConfig<float>(LegacyManiaSkinConfigurationLookups.HoldNoteLightScale, Index)?.Value
++                               ?? 1;
++
++            // Create a temporary animation to retrieve the number of frames, in an effort to calculate the intended frame length.
++            using var tmp = skin.GetAnimation(lightImage, true, false);
++            double frameLength = 0;
++
++            if (tmp is IFramedAnimation tmpAnimation && tmpAnimation.FrameCount > 0)
++                frameLength = Math.Max(1000 / 60.0, 170.0 / tmpAnimation.FrameCount);
++
++            var light = skin.GetAnimation(lightImage, true, true, frameLength: frameLength)?.With(d =>
++            {
++                d.Origin = Anchor.Centre;
++                d.Anchor = Direction.Value == ScrollingDirection.Up ? Anchor.TopCentre : Anchor.BottomCentre;
++                d.Blending = BlendingParameters.Additive;
++                d.Scale = new Vector2(lightScale);
++            });
++
++            HitTargetInsetContainer? container = light != null
++                ? new HitTargetInsetContainer
++                {
++                    Alpha = 0,
++                    Child = light
++                }
++                : null;
++
++            bool keep = false;
++
++            lock (legacyHoldLightLock)
++            {
++                if (!IsDisposed && !legacyHoldLightLoaded && generation == legacyHoldLightGeneration)
++                {
++                    legacyHoldLight = light;
++                    legacyHoldLightContainer = container;
++                    legacyHoldLightLoaded = true;
++                    keep = true;
++                }
++            }
++
++            if (!keep)
++                container?.Dispose();
++        }
++
++        private void resetLegacyHoldLight()
++        {
++            HitTargetInsetContainer? container;
++
++            lock (legacyHoldLightLock)
++            {
++                legacyHoldLightGeneration++;
++                container = legacyHoldLightContainer;
++                legacyHoldLightContainer = null;
++                legacyHoldLight = null;
++                legacyHoldLightLoaded = false;
++            }
++
++            if (container != null)
++            {
++                if (container.Parent != null)
++                    TopLevelContainer.Remove(container, true);
++                else
++                    container.Dispose();
++            }
++
++            activeLegacyHoldLightOwners.Clear();
+         }
+ 
+         private void onSourceChanged()
+         {
++            resetLegacyHoldLight();
++
+             AccentColour.Value = skin.GetManiaSkinConfig<Color4>(LegacyManiaSkinConfigurationLookups.ColumnBackgroundColour, Index)?.Value ?? Color4.Black;
+ 
+             leftColumnSpacing = skin.GetConfig<ManiaSkinConfigurationLookup, float>(
+@@ -150,10 +326,24 @@ protected override void Dispose(bool isDisposing)
+             // must happen before children are disposed in base call to prevent illegal accesses to the hit explosion pool.
+             NewResult -= OnNewResult;
+ 
+-            base.Dispose(isDisposing);
+-
+             if (skin.IsNotNull())
+                 skin.SourceChanged -= onSourceChanged;
++
++            HitTargetInsetContainer? unattachedContainer;
++
++            lock (legacyHoldLightLock)
++            {
++                legacyHoldLightGeneration++;
++                unattachedContainer = legacyHoldLightContainer?.Parent == null ? legacyHoldLightContainer : null;
++                legacyHoldLightContainer = null;
++                legacyHoldLight = null;
++                legacyHoldLightLoaded = false;
++            }
++
++            unattachedContainer?.Dispose();
++
++            activeLegacyHoldLightOwners.Clear();
++            base.Dispose(isDisposing);
+         }
+ 
+         protected override IReadOnlyDependencyContainer CreateChildDependencies(IReadOnlyDependencyContainer parent)
+diff --git a/osu.Game.Rulesets.Mania/UI/OrderedHitPolicy.cs b/osu.Game.Rulesets.Mania/UI/OrderedHitPolicy.cs
+index b6e8fb7191..d5f530eb0f 100644
+--- a/osu.Game.Rulesets.Mania/UI/OrderedHitPolicy.cs
++++ b/osu.Game.Rulesets.Mania/UI/OrderedHitPolicy.cs
+@@ -2,7 +2,6 @@
+ // See the LICENCE file in the repository root for full licence text.
+ 
+ using System.Collections.Generic;
+-using osu.Framework.Extensions.IEnumerableExtensions;
+ using osu.Game.Rulesets.Mania.Objects.Drawables;
+ using osu.Game.Rulesets.Objects;
+ using osu.Game.Rulesets.Objects.Drawables;
+@@ -16,6 +15,7 @@ namespace osu.Game.Rulesets.Mania.UI
+     public class OrderedHitPolicy
+     {
+         private readonly HitObjectContainer hitObjectContainer;
++        private readonly List<DrawableHitObject> earlierObjectsBuffer = new List<DrawableHitObject>();
+ 
+         public OrderedHitPolicy(HitObjectContainer hitObjectContainer)
+         {
+@@ -33,7 +33,7 @@ public OrderedHitPolicy(HitObjectContainer hitObjectContainer)
+         /// <returns>Whether <paramref name="hitObject"/> can be hit at the given <paramref name="time"/>.</returns>
+         public bool IsHittable(DrawableHitObject hitObject, double time)
+         {
+-            var nextObject = hitObjectContainer.AliveObjects.GetNext(hitObject);
++            var nextObject = hitObjectContainer.GetNextAliveObject(hitObject);
+             return nextObject == null || time < nextObject.HitObject.StartTime;
+         }
+ 
+@@ -43,32 +43,27 @@ public bool IsHittable(DrawableHitObject hitObject, double time)
+         /// <param name="hitObject">The <see cref="HitObject"/> that was hit.</param>
+         public void HandleHit(DrawableHitObject hitObject)
+         {
+-            foreach (var obj in enumerateHitObjectsUpTo(hitObject.HitObject.StartTime))
+-            {
+-                if (obj.Judged)
+-                    continue;
+-
+-                ((DrawableManiaHitObject)obj).MissForcefully();
+-            }
+-        }
++            double targetTime = hitObject.HitObject.StartTime;
++            hitObjectContainer.CollectAliveObjectsEndingBefore(targetTime, earlierObjectsBuffer);
+ 
+-        private IEnumerable<DrawableHitObject> enumerateHitObjectsUpTo(double targetTime)
+-        {
+-            foreach (var obj in hitObjectContainer.AliveObjects)
++            for (int i = 0; i < earlierObjectsBuffer.Count; i++)
+             {
+-                if (obj.HitObject.GetEndTime() >= targetTime)
+-                    yield break;
++                var obj = earlierObjectsBuffer[i];
+ 
+-                yield return obj;
++                if (!obj.Judged)
++                    ((DrawableManiaHitObject)obj).MissForcefully();
+ 
+                 foreach (var nestedObj in obj.NestedHitObjects)
+                 {
+                     if (nestedObj.HitObject.GetEndTime() >= targetTime)
+                         break;
+ 
+-                    yield return nestedObj;
++                    if (!nestedObj.Judged)
++                        ((DrawableManiaHitObject)nestedObj).MissForcefully();
+                 }
+             }
++
++            earlierObjectsBuffer.Clear();
+         }
+     }
+ }
+diff --git a/osu.Game/Rulesets/UI/HitObjectContainer.cs b/osu.Game/Rulesets/UI/HitObjectContainer.cs
+index c2879e6d87..4416f18729 100644
+--- a/osu.Game/Rulesets/UI/HitObjectContainer.cs
++++ b/osu.Game/Rulesets/UI/HitObjectContainer.cs
+@@ -23,6 +23,77 @@ public partial class HitObjectContainer : PooledDrawableWithLifetimeContainer<Hi
+ 
+         public IEnumerable<DrawableHitObject> AliveObjects => AliveEntries.Values.OrderBy(h => h.HitObject.StartTime);
+ 
++        private readonly List<(DrawableHitObject Object, int Order)> aliveObjectsBuffer = new List<(DrawableHitObject, int)>();
++
++        /// <summary>
++        /// Finds the next alive <see cref="DrawableHitObject"/> after <paramref name="hitObject"/> in ascending start-time order
++        /// without allocating or sorting.
++        /// </summary>
++        public DrawableHitObject GetNextAliveObject(DrawableHitObject hitObject)
++        {
++            double targetStartTime = hitObject.HitObject.StartTime;
++            bool seenTarget = false;
++            DrawableHitObject bestLater = null;
++            double bestLaterStartTime = double.PositiveInfinity;
++
++            foreach (var kvp in AliveEntries)
++            {
++                var obj = kvp.Value;
++
++                if (ReferenceEquals(obj, hitObject))
++                {
++                    seenTarget = true;
++                    continue;
++                }
++
++                double startTime = obj.HitObject.StartTime;
++
++                if (startTime == targetStartTime)
++                {
++                    if (seenTarget)
++                        return obj;
++                }
++                else if (startTime > targetStartTime && startTime < bestLaterStartTime)
++                {
++                    bestLater = obj;
++                    bestLaterStartTime = startTime;
++                }
++            }
++
++            return seenTarget ? bestLater : null;
++        }
++
++        /// <summary>
++        /// Populates <paramref name="results"/> with all alive <see cref="DrawableHitObject"/>s preceding the first alive object
++        /// whose end time is at or after <paramref name="targetTime"/>, in ascending start-time order, without LINQ allocations.
++        /// </summary>
++        public void CollectAliveObjectsEndingBefore(double targetTime, List<DrawableHitObject> results)
++        {
++            results.Clear();
++
++            int order = 0;
++
++            foreach (var kvp in AliveEntries)
++                aliveObjectsBuffer.Add((kvp.Value, order++));
++
++            // Break start time ties by enumeration order to match the stable sort of AliveObjects.
++            aliveObjectsBuffer.Sort(static (a, b) =>
++            {
++                int comparison = a.Object.HitObject.StartTime.CompareTo(b.Object.HitObject.StartTime);
++                return comparison != 0 ? comparison : a.Order.CompareTo(b.Order);
++            });
++
++            foreach (var (obj, _) in aliveObjectsBuffer)
++            {
++                if (obj.HitObject.GetEndTime() >= targetTime)
++                    break;
++
++                results.Add(obj);
++            }
++
++            aliveObjectsBuffer.Clear();
++        }
++
+         /// <summary>
+         /// Invoked when a <see cref="DrawableHitObject"/> is judged.
+         /// </summary>
+diff --git a/osu.Game/Rulesets/UI/Scrolling/Algorithms/SequentialScrollAlgorithm.cs b/osu.Game/Rulesets/UI/Scrolling/Algorithms/SequentialScrollAlgorithm.cs
+index cc20d68ad9..fbeec7ff4b 100644
+--- a/osu.Game/Rulesets/UI/Scrolling/Algorithms/SequentialScrollAlgorithm.cs
++++ b/osu.Game/Rulesets/UI/Scrolling/Algorithms/SequentialScrollAlgorithm.cs
+@@ -22,6 +22,13 @@ public class SequentialScrollAlgorithm : IScrollAlgorithm
+         /// </summary>
+         private readonly List<PositionMapping> positionMappings = new List<PositionMapping>();
+ 
++        private double mappingTimeRange;
++        private bool hasCachedTimePosition;
++        private double cachedTime;
++        private double cachedTimeRange;
++        private double cachedRelativePosition;
++        private int lastTimeMappingIndex;
++
+         public SequentialScrollAlgorithm(IReadOnlyList<MultiplierControlPoint> controlPoints)
+         {
+             this.controlPoints = controlPoints;
+@@ -40,17 +47,18 @@ public float GetLength(double startTime, double endTime, double timeRange, float
+ 
+         public float PositionAt(double time, double currentTime, double timeRange, float scrollLength, double? originTime = null)
+         {
+-            double timelineLength = relativePositionAt(time, timeRange) - relativePositionAt(currentTime, timeRange);
++            double currentRelativePosition = cachedRelativePositionAt(currentTime, timeRange);
++            double timelineLength = relativePositionAt(time, timeRange) - currentRelativePosition;
+             return (float)(timelineLength * scrollLength);
+         }
+ 
+         public double TimeAt(float position, double currentTime, double timeRange, float scrollLength)
+         {
+             if (controlPoints.Count == 0)
+-                return position * timeRange;
++                return position * timeRange / scrollLength + currentTime;
+ 
+             // Find the position at the current time, and the given length.
+-            double relativePosition = relativePositionAt(currentTime, timeRange) + position / scrollLength;
++            double relativePosition = cachedRelativePositionAt(currentTime, timeRange) + position / scrollLength;
+ 
+             var positionMapping = findControlPointMapping(timeRange, new PositionMapping(0, null, relativePosition), by_position_comparer);
+ 
+@@ -58,7 +66,25 @@ public double TimeAt(float position, double currentTime, double timeRange, float
+             return positionMapping.Time + (relativePosition - positionMapping.Position) * timeRange / positionMapping.ControlPoint.Multiplier;
+         }
+ 
+-        public void Reset() => positionMappings.Clear();
++        public void Reset()
++        {
++            positionMappings.Clear();
++            hasCachedTimePosition = false;
++            lastTimeMappingIndex = 0;
++        }
++
++        private double cachedRelativePositionAt(in double time, in double timeRange)
++        {
++            if (hasCachedTimePosition && time == cachedTime && timeRange == cachedTimeRange)
++                return cachedRelativePosition;
++
++            double value = relativePositionAt(time, timeRange);
++            cachedTime = time;
++            cachedTimeRange = timeRange;
++            cachedRelativePosition = value;
++            hasCachedTimePosition = true;
++            return value;
++        }
+ 
+         /// <summary>
+         /// Finds the position which corresponds to a point in time.
+@@ -92,6 +118,16 @@ private PositionMapping findControlPointMapping(in double timeRange, in Position
+         {
+             generatePositionMappings(timeRange);
+ 
++            if (comparer == null)
++            {
++                // Consecutive objects often lie within the same control point interval.
++                int index = lastTimeMappingIndex;
++                var current = positionMappings[index];
++
++                if ((index == 0 || search.Time >= current.Time) && (index + 1 == positionMappings.Count || search.Time < positionMappings[index + 1].Time))
++                    return current;
++            }
++
+             int mappingIndex = positionMappings.BinarySearch(search, comparer ?? Comparer<PositionMapping>.Default);
+ 
+             if (mappingIndex < 0)
+@@ -103,6 +139,9 @@ private PositionMapping findControlPointMapping(in double timeRange, in Position
+                 Debug.Assert(mappingIndex < positionMappings.Count);
+             }
+ 
++            if (comparer == null)
++                lastTimeMappingIndex = mappingIndex;
++
+             var mapping = positionMappings[mappingIndex];
+             Debug.Assert(mapping.ControlPoint != null);
+ 
+@@ -116,11 +155,14 @@ private PositionMapping findControlPointMapping(in double timeRange, in Position
+         private void generatePositionMappings(in double timeRange)
+         {
+             if (positionMappings.Count > 0)
+-                return;
++            {
++                if (mappingTimeRange == timeRange)
++                    return;
+ 
+-            if (controlPoints.Count == 0)
+-                return;
++                Reset();
++            }
+ 
++            mappingTimeRange = timeRange;
+             positionMappings.Add(new PositionMapping(controlPoints[0].Time, controlPoints[0]));
+ 
+             for (int i = 0; i < controlPoints.Count - 1; i++)
+-- 
+2.56.1
+

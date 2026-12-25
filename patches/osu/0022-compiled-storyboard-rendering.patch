@@ -1,0 +1,3269 @@
+From 4671344b6707b754fa60652a642652530f4805fc Mon Sep 17 00:00:00 2001
+From: shavitush <3672466+shavitush@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 20:39:26 +0200
+Subject: [PATCH] Storyboards: compile sprite timelines and render via bulk
+ quad batches
+
+- Add StoryboardTimeline and StoryboardTimelineEvaluator to compile contiguous runs of StoryboardSprite and StoryboardAnimation elements into immutable flat arrays with folded constants, folded loops, sorted lifetime events, peak concurrency sizing, and terminal zero-alpha/zero-scale tail retirement.
+- Add CompiledStoryboardSpriteBatch to render each compiled run through a single Drawable and DrawNode with pre-sized draw-thread scratch buffers, bitset lifetime tracking, persistent zero-allocation worker evaluation for large active batches, adjacent texture/blend run coalescing, and IRenderer.DrawTexturedQuads submission.
+- Enable compiled rendering by default in DrawableStoryboard and DrawableStoryboardLayer while preserving exact painter order around fallback drawables for triggers, videos, samples, custom subclasses, and ambiguous overlapping loops.
+- Add TestSceneCompiledStoryboard covering compilation guards, animation frame boundaries, masking and skin updates, gradient colours, and differential parity against DrawableStoryboardSprite.
+---
+ .../Gameplay/TestSceneCompiledStoryboard.cs   |  522 ++++++++
+ .../TestSceneDrawableStoryboardSprite.cs      |    2 +
+ .../Gameplay/TestSceneStoryboardCommands.cs   |    2 +
+ .../CompiledStoryboardSpriteBatch.cs          | 1106 +++++++++++++++++
+ .../Drawables/DrawableStoryboard.cs           |    9 +-
+ .../Drawables/DrawableStoryboardLayer.cs      |   31 +-
+ .../Drawables/StoryboardTimeline.cs           | 1090 ++++++++++++++++
+ .../Drawables/StoryboardTimelineEvaluator.cs  |  384 ++++++
+ 8 files changed, 3144 insertions(+), 2 deletions(-)
+ create mode 100644 osu.Game.Tests/Gameplay/TestSceneCompiledStoryboard.cs
+ create mode 100644 osu.Game/Storyboards/Drawables/CompiledStoryboardSpriteBatch.cs
+ create mode 100644 osu.Game/Storyboards/Drawables/StoryboardTimeline.cs
+ create mode 100644 osu.Game/Storyboards/Drawables/StoryboardTimelineEvaluator.cs
+
+diff --git a/osu.Game.Tests/Gameplay/TestSceneCompiledStoryboard.cs b/osu.Game.Tests/Gameplay/TestSceneCompiledStoryboard.cs
+new file mode 100644
+index 0000000000..353fc0f583
+--- /dev/null
++++ b/osu.Game.Tests/Gameplay/TestSceneCompiledStoryboard.cs
+@@ -0,0 +1,522 @@
++// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
++// See the LICENCE file in the repository root for full licence text.
++
++using System;
++using System.Collections.Generic;
++using System.IO;
++using System.Linq;
++using System.Threading;
++using System.Threading.Tasks;
++using Moq;
++using NUnit.Framework;
++using osu.Framework.Graphics;
++using osu.Framework.Graphics.Colour;
++using osu.Framework.Graphics.Primitives;
++using osu.Framework.Graphics.Rendering.Dummy;
++using osu.Framework.IO.Stores;
++using osu.Framework.Testing;
++using osu.Framework.Timing;
++using osu.Game.Skinning;
++using osu.Game.Storyboards;
++using osu.Game.Storyboards.Drawables;
++using osu.Game.Tests.Resources;
++using osu.Game.Tests.Visual;
++using osuTK;
++using osuTK.Graphics;
++
++namespace osu.Game.Tests.Gameplay
++{
++    [HeadlessTest]
++    public partial class TestSceneCompiledStoryboard : OsuTestScene
++    {
++        [Test]
++        public void TestCanCompileGuards()
++        {
++            var plainSprite = new StoryboardSprite(StoryboardElementSource.Beatmap, "a.png", Anchor.Centre, Vector2.Zero);
++            plainSprite.Commands.AddAlpha(Easing.None, 0, 1000, 1, 1);
++            Assert.That(StoryboardTimeline.CanCompile(plainSprite), Is.True);
++
++            var animation = new StoryboardAnimation(StoryboardElementSource.Beatmap, "anim.png", Anchor.Centre, Vector2.Zero, 4, 100, AnimationLoopType.LoopForever);
++            animation.Commands.AddAlpha(Easing.None, 0, 1000, 1, 1);
++            Assert.That(StoryboardTimeline.CanCompile(animation), Is.True);
++
++            var triggered = new StoryboardSprite(StoryboardElementSource.Beatmap, "a.png", Anchor.Centre, Vector2.Zero);
++            triggered.Commands.AddAlpha(Easing.None, 0, 1000, 1, 1);
++            triggered.AddTriggerGroup("Passing", 0, 1000, 0).AddFlipV(Easing.None, 0, 0, true, true);
++            Assert.That(StoryboardTimeline.CanCompile(triggered), Is.False);
++
++            var video = new StoryboardVideo(StoryboardElementSource.Beatmap, "video.mp4", 0);
++            Assert.That(StoryboardTimeline.CanCompile(video), Is.False);
++
++            var sample = new StoryboardSampleInfo(StoryboardElementSource.Beatmap, "hit.wav", 0, 100);
++            Assert.That(StoryboardTimeline.CanCompile(sample), Is.False);
++
++            var customSubclass = new CustomStoryboardSprite();
++            customSubclass.Commands.AddAlpha(Easing.None, 0, 1000, 1, 1);
++            Assert.That(StoryboardTimeline.CanCompile(customSubclass), Is.False);
++
++            // Overlapping loops on the same property must fall back.
++            var ambiguousLoops = new StoryboardSprite(StoryboardElementSource.Beatmap, "a.png", Anchor.Centre, Vector2.Zero);
++            ambiguousLoops.Commands.AddAlpha(Easing.None, 0, 5000, 1, 1);
++            var loop1 = ambiguousLoops.AddLoopingGroup(0, 5);
++            loop1.AddX(Easing.None, 0, 1000, 0, 100);
++            var loop2 = ambiguousLoops.AddLoopingGroup(500, 5);
++            loop2.AddX(Easing.None, 0, 1000, 200, 300);
++            Assert.That(StoryboardTimeline.CanCompile(ambiguousLoops), Is.False);
++
++            // Plain command starting strictly inside a loop on the same property must fall back.
++            var plainDuringLoop = new StoryboardSprite(StoryboardElementSource.Beatmap, "a.png", Anchor.Centre, Vector2.Zero);
++            plainDuringLoop.Commands.AddAlpha(Easing.None, 0, 5000, 1, 1);
++            plainDuringLoop.AddLoopingGroup(0, 5).AddX(Easing.None, 0, 1000, 0, 100);
++            plainDuringLoop.Commands.AddX(Easing.None, 1500, 2000, 50, 60);
++            Assert.That(StoryboardTimeline.CanCompile(plainDuringLoop), Is.False);
++
++            // Strictly overlapping parameter commands must fall back because TransformSequence.TransformAborted depends on load clock time.
++            var overlappingStep = new StoryboardSprite(StoryboardElementSource.Beatmap, "a.png", Anchor.Centre, Vector2.Zero);
++            overlappingStep.Commands.AddAlpha(Easing.None, 0, 3000, 1, 1);
++            overlappingStep.Commands.AddFlipH(Easing.None, 500, 1500, true, false);
++            overlappingStep.Commands.AddFlipH(Easing.None, 1000, 2000, true, false);
++            Assert.That(StoryboardTimeline.CanCompile(overlappingStep), Is.False);
++        }
++
++        [Test]
++        public void TestInvalidCommandDataFallsBack()
++        {
++            var invalidTime = new StoryboardSprite(StoryboardElementSource.Beatmap, "test", Anchor.Centre, Vector2.Zero);
++            invalidTime.Commands.AddAlpha(Easing.None, double.NaN, 100, 0, 1);
++            Assert.That(StoryboardTimeline.CanCompile(invalidTime), Is.False);
++            Assert.That(StoryboardTimeline.Compile(new[] { invalidTime }).Elements, Is.Empty);
++
++            var invalidValue = new StoryboardSprite(StoryboardElementSource.Beatmap, "test", Anchor.Centre, Vector2.Zero);
++            invalidValue.AddLoopingGroup(100, 3).AddVectorScale(Easing.None, 0, 100, Vector2.One, new Vector2(float.PositiveInfinity, 1));
++            Assert.That(StoryboardTimeline.CanCompile(invalidValue), Is.False);
++
++            var animation = new StoryboardAnimation(StoryboardElementSource.Beatmap, "test", Anchor.Centre, Vector2.Zero, -1, 100, AnimationLoopType.LoopForever);
++            animation.Commands.AddAlpha(Easing.None, 0, 500, 1, 1);
++            Assert.That(StoryboardTimeline.CanCompile(animation), Is.False);
++            animation.FrameCount = 4;
++            animation.FrameDelay = double.NaN;
++            Assert.That(StoryboardTimeline.CanCompile(animation), Is.False);
++        }
++
++        [Test]
++        public void TestAmbiguousLoopCommandsFallBack()
++        {
++            var interrupted = new StoryboardSprite(StoryboardElementSource.Beatmap, "test", Anchor.Centre, Vector2.Zero);
++            var loop = interrupted.AddLoopingGroup(100, 3);
++            loop.AddX(Easing.None, 0, 100, 0, 100);
++            loop.AddX(Easing.None, 50, 75, 0, 10);
++            Assert.That(StoryboardTimeline.CanCompile(interrupted), Is.False);
++
++            var collapsed = new StoryboardSprite(StoryboardElementSource.Beatmap, "test", Anchor.Centre, Vector2.Zero);
++            collapsed.AddLoopingGroup(100, 3).AddX(Easing.None, 0, 100, 0, 100);
++            collapsed.AddLoopingGroup(250, 3).AddX(Easing.None, 0, 0, 20, 20);
++            Assert.That(StoryboardTimeline.CanCompile(collapsed), Is.False);
++
++            var tied = new StoryboardSprite(StoryboardElementSource.Beatmap, "test", Anchor.Centre, Vector2.Zero);
++            tied.AddLoopingGroup(100, 3).AddFlipH(Easing.None, 0, 100, true, false);
++            Assert.That(StoryboardTimeline.CanCompile(tied), Is.False);
++
++            // A one-shot loop command sorts after the repeating loop's first transform and stops it from scheduling the next iteration.
++            var oneShotAtLoopStart = new StoryboardSprite(StoryboardElementSource.Beatmap, "test", Anchor.Centre, Vector2.Zero);
++            oneShotAtLoopStart.AddLoopingGroup(100, 3).AddAlpha(Easing.None, 0, 100, 0, 1);
++            oneShotAtLoopStart.AddLoopingGroup(100, 0).AddAlpha(Easing.None, 0, 50, 1, 0);
++            Assert.That(StoryboardTimeline.CanCompile(oneShotAtLoopStart), Is.False);
++        }
++
++        [Test]
++        public void TestFinalLoopBoundary()
++        {
++            var sprite = new StoryboardSprite(StoryboardElementSource.Beatmap, "test", Anchor.Centre, Vector2.Zero);
++            sprite.AddLoopingGroup(0, 3).AddX(Easing.None, 0, 5, 0, 100);
++            var timeline = StoryboardTimeline.Compile(new[] { sprite });
++
++            Assert.That(StoryboardTimelineEvaluator.EvaluateFull(timeline, 0, Math.BitDecrement(15)).X, Is.EqualTo(100));
++            Assert.That(StoryboardTimelineEvaluator.EvaluateFull(timeline, 0, 15).X, Is.Zero);
++        }
++
++        [Test]
++        public void TestPeakExcludesSimultaneousExits()
++        {
++            var first = new StoryboardSprite(StoryboardElementSource.Beatmap, "test", Anchor.Centre, Vector2.Zero);
++            first.Commands.AddAlpha(Easing.None, 0, 100, 1, 1);
++            var next = new StoryboardSprite(StoryboardElementSource.Beatmap, "test", Anchor.Centre, Vector2.Zero);
++            next.Commands.AddAlpha(Easing.None, 100, 200, 1, 1);
++
++            Assert.That(StoryboardTimeline.Compile(new[] { first, next }).PeakActiveCount, Is.EqualTo(1));
++        }
++
++        [Test]
++        public void TestGradientUsesSpritePositionAndOrientation()
++        {
++            var gradient = ColourInfo.GradientHorizontal(Color4.Black, Color4.White);
++            var screenQuad = new Quad(150, 20, -100, 60);
++            var inverse = Matrix3.CreateScale(0.5f, 0.5f, 1);
++            var colour = CompiledStoryboardSpriteBatch.ApplyParentGradient(gradient, screenQuad, inverse, new Vector2(100), Color4.White);
++
++            Assert.That(colour.TopLeft.SRGB.R, Is.EqualTo(0.75f).Within(1e-6f));
++            Assert.That(colour.BottomRight.SRGB.R, Is.EqualTo(0.25f).Within(1e-6f));
++        }
++
++        [Test]
++        public void TestMaskAndSkinChangesWhilePaused()
++        {
++            var skin = new Mock<ISkinSource>();
++            var texture = new DummyRenderer().CreateTexture(10, 10);
++            skin.Setup(s => s.GetTexture("anim0", default, default)).Returns(texture);
++            DependencyProvidingContainer parent = null!;
++            CompiledStoryboardSpriteBatch batch = null!;
++            long previousId = 0;
++
++            AddStep("load paused batch", () =>
++            {
++                var animation = new StoryboardAnimation(StoryboardElementSource.Beatmap, "anim.png", Anchor.Centre, Vector2.Zero, 4, 100, AnimationLoopType.LoopForever);
++                animation.Commands.AddAlpha(Easing.None, 0, 1000, 1, 1);
++                Child = parent = new DependencyProvidingContainer
++                {
++                    CachedDependencies = new (Type, object)[]
++                    {
++                        (typeof(ISkinSource), skin.Object),
++                        (typeof(Storyboard), new TestStoryboard { UseSkinSprites = true }),
++                    },
++                    Size = new Vector2(100),
++                    Masking = true,
++                    Clock = new FramedClock(new ManualClock()),
++                    Child = batch = new CompiledStoryboardSpriteBatch(new[] { animation }),
++                };
++            });
++
++            AddStep("change mask without advancing time", () =>
++            {
++                batch.UpdateSubTreeMasking();
++                parent.Width = 50;
++                long beforeMasking = batch.InvalidationID;
++                batch.UpdateSubTreeMasking();
++                Assert.That(batch.InvalidationID, Is.GreaterThan(beforeMasking));
++            });
++
++            AddStep("replace skin twice before update", () =>
++            {
++                previousId = batch.InvalidationID;
++                skin.Setup(s => s.GetTexture("anim1", default, default)).Returns(texture);
++                skin.Raise(s => s.SourceChanged -= null!);
++                skin.Raise(s => s.SourceChanged -= null!);
++                skin.Verify(s => s.GetTexture("anim2", default, default), Times.Never);
++            });
++
++            AddStep("check single refresh and unsubscribe", () =>
++            {
++                Assert.That(batch.InvalidationID, Is.GreaterThan(previousId));
++                skin.Verify(s => s.GetTexture("anim2", default, default), Times.Once);
++                parent.Remove(batch, true);
++                skin.VerifyRemove(s => s.SourceChanged -= It.IsAny<Action>(), Times.Once);
++            });
++        }
++
++        [Test]
++        public void TestTerminalInvisibleTailTrimming()
++        {
++            var fadedSprite = new StoryboardSprite(StoryboardElementSource.Beatmap, "dot.png", Anchor.Centre, Vector2.Zero);
++            fadedSprite.Commands.AddAlpha(Easing.None, 1000, 2000, 1, 0);
++            var loop = fadedSprite.AddLoopingGroup(1000, 100);
++            loop.AddX(Easing.None, 0, 1000, 0, 100);
++
++            var timeline = StoryboardTimeline.Compile(new[] { fadedSprite });
++            Assert.That(timeline.Elements.Length, Is.EqualTo(1));
++            Assert.That(timeline.Elements[0].RenderStartTime, Is.EqualTo(1000));
++            Assert.That(timeline.Elements[0].RenderEndTime, Is.EqualTo(2000));
++
++            // Always-invisible sprite is dropped completely at compile time.
++            var invisibleSprite = new StoryboardSprite(StoryboardElementSource.Beatmap, "dot.png", Anchor.Centre, Vector2.Zero);
++            invisibleSprite.Commands.AddAlpha(Easing.None, 0, 5000, 0, 0);
++            var emptyTimeline = StoryboardTimeline.Compile(new[] { invisibleSprite });
++            Assert.That(emptyTimeline.Elements.Length, Is.EqualTo(0));
++        }
++
++        [Test]
++        public void TestAnimationFrameSelection()
++        {
++            var loopAnim = new StoryboardAnimation(StoryboardElementSource.Beatmap, "f.png", Anchor.Centre, Vector2.Zero, 4, 100, AnimationLoopType.LoopForever);
++            loopAnim.Commands.AddAlpha(Easing.None, 1000, 5000, 1, 1);
++
++            var onceAnim = new StoryboardAnimation(StoryboardElementSource.Beatmap, "f.png", Anchor.Centre, Vector2.Zero, 4, 100, AnimationLoopType.LoopOnce);
++            onceAnim.Commands.AddAlpha(Easing.None, 1000, 5000, 1, 1);
++
++            var timeline = StoryboardTimeline.Compile(new StoryboardSprite[] { loopAnim, onceAnim });
++
++            // Negative elapsed clamps to frame 0 for both LoopForever and LoopOnce (matching AnimationClockComposite).
++            Assert.That(StoryboardTimelineEvaluator.EvaluateFull(timeline, 0, 850).AnimationFrameIndex, Is.EqualTo(0));
++            Assert.That(StoryboardTimelineEvaluator.EvaluateFull(timeline, 1, 850).AnimationFrameIndex, Is.EqualTo(0));
++
++            Assert.That(StoryboardTimelineEvaluator.EvaluateFull(timeline, 0, 1000).AnimationFrameIndex, Is.EqualTo(0));
++            Assert.That(StoryboardTimelineEvaluator.EvaluateFull(timeline, 0, 1150).AnimationFrameIndex, Is.EqualTo(1));
++            Assert.That(StoryboardTimelineEvaluator.EvaluateFull(timeline, 0, 1399).AnimationFrameIndex, Is.EqualTo(3));
++            Assert.That(StoryboardTimelineEvaluator.EvaluateFull(timeline, 0, 1450).AnimationFrameIndex, Is.EqualTo(0));
++            Assert.That(StoryboardTimelineEvaluator.EvaluateFull(timeline, 0, 1650).AnimationFrameIndex, Is.EqualTo(2));
++
++            Assert.That(StoryboardTimelineEvaluator.EvaluateFull(timeline, 1, 1150).AnimationFrameIndex, Is.EqualTo(1));
++            Assert.That(StoryboardTimelineEvaluator.EvaluateFull(timeline, 1, 1450).AnimationFrameIndex, Is.EqualTo(3));
++            Assert.That(StoryboardTimelineEvaluator.EvaluateFull(timeline, 1, 4500).AnimationFrameIndex, Is.EqualTo(3));
++
++            Assert.That(StoryboardTimelineEvaluator.EvaluateFull(timeline, 0, 1250, timeline.Textures[0].WithFrameCount(2)).AnimationFrameIndex, Is.Zero);
++            Assert.That(StoryboardTimelineEvaluator.EvaluateFull(timeline, 1, 1450, timeline.Textures[0].WithFrameCount(6)).AnimationFrameIndex, Is.EqualTo(4));
++        }
++
++        [Test]
++        public void TestFractionalFrameBoundaries()
++        {
++            var animation = new StoryboardAnimation(StoryboardElementSource.Beatmap, "f.png", Anchor.Centre, Vector2.Zero, 12, 1000.0 / 60, AnimationLoopType.LoopForever);
++            animation.Commands.AddAlpha(Easing.None, 0, 1000, 1, 1);
++            var timeline = StoryboardTimeline.Compile(new[] { animation });
++            double boundary = 0;
++            for (int i = 0; i < 10; i++)
++                boundary += animation.FrameDelay;
++
++            Assert.That(StoryboardTimelineEvaluator.EvaluateFull(timeline, 0, Math.BitDecrement(boundary)).AnimationFrameIndex, Is.EqualTo(9));
++            Assert.That(StoryboardTimelineEvaluator.EvaluateFull(timeline, 0, boundary).AnimationFrameIndex, Is.EqualTo(10));
++            Assert.That(StoryboardTimelineEvaluator.EvaluateFull(timeline, 0, boundary, timeline.Textures[0].WithFrameCount(10)).AnimationFrameIndex, Is.Zero);
++        }
++
++        [Test]
++        public void TestDifferentialParityAgainstDrawableStoryboardSprite()
++        {
++            var manualClock = new ManualClock { IsRunning = false };
++            var sprites = createParityTestSprites();
++            StoryboardTimeline timeline = null!;
++            TestDrawableStoryboard uncompiledStoryboard = null!;
++
++            AddStep("setup uncompiled storyboard and compiled timeline", () =>
++            {
++                var sb = new TestStoryboard();
++                var layer = sb.GetLayer("Background");
++                foreach (var s in sprites)
++                    layer.Add(s);
++
++                timeline = StoryboardTimeline.Compile(sprites);
++                uncompiledStoryboard = new TestDrawableStoryboard(sb, useCompiled: false)
++                {
++                    Clock = new FramedClock(manualClock),
++                };
++
++                Child = uncompiledStoryboard;
++            });
++
++            // Exercise forward playback, exact boundaries, large forward jumps, and backward rewinds.
++            double[] timestamps =
++            {
++                -100, 0, 100, 250, 499, 500, 750, 999, 1000, 1100, 1250, 1500, 1750, 1999, 2000,
++                2250, 2600, 3000, 3500, 4200, 5000, 9999, 15000,
++                2600, 1250, 999, 500, 0, 1800, 1000
++            };
++
++            foreach (double t in timestamps)
++            {
++                AddStep($"seek to {t}ms", () => manualClock.CurrentTime = t);
++                AddWaitStep("update transforms", 2);
++                AddAssert($"compiled matches DrawableStoryboardSprite at {t}ms", () =>
++                {
++                    var drawables = uncompiledStoryboard.ChildrenOfType<DrawableStoryboardSprite>().ToList();
++                    Assert.That(drawables.Count, Is.EqualTo(sprites.Count));
++                    Assert.That(timeline.Elements.Length, Is.EqualTo(sprites.Count));
++
++                    for (int i = 0; i < drawables.Count; i++)
++                    {
++                        var expected = drawables[i];
++                        var actual = StoryboardTimelineEvaluator.EvaluateFull(timeline, i, t);
++
++                        bool expectedVisible = t >= expected.LifetimeStart && t < expected.LifetimeEnd && expected.IsPresent;
++
++                        Assert.That(actual.IsPresent, Is.EqualTo(expectedVisible), $"sprite[{i}] IsPresent mismatch at t={t}");
++
++                        if (!expectedVisible)
++                            continue;
++
++                        Assert.That(actual.X, Is.EqualTo(expected.X).Within(1e-3f), $"sprite[{i}] X mismatch at t={t}");
++                        Assert.That(actual.Y, Is.EqualTo(expected.Y).Within(1e-3f), $"sprite[{i}] Y mismatch at t={t}");
++                        Assert.That(actual.Scale, Is.EqualTo(expected.Scale.X).Within(1e-3f), $"sprite[{i}] Scale mismatch at t={t}");
++                        Assert.That(actual.VectorScale.X, Is.EqualTo(expected.VectorScale.X).Within(1e-3f), $"sprite[{i}] VectorScale.X mismatch at t={t}");
++                        Assert.That(actual.VectorScale.Y, Is.EqualTo(expected.VectorScale.Y).Within(1e-3f), $"sprite[{i}] VectorScale.Y mismatch at t={t}");
++                        Assert.That(actual.Rotation, Is.EqualTo(expected.Rotation).Within(1e-3f), $"sprite[{i}] Rotation mismatch at t={t}");
++                        Assert.That(actual.Alpha, Is.EqualTo(expected.Alpha).Within(1e-3f), $"sprite[{i}] Alpha mismatch at t={t}");
++                        Assert.That(actual.FlipH, Is.EqualTo(expected.FlipH), $"sprite[{i}] FlipH mismatch at t={t}");
++                        Assert.That(actual.FlipV, Is.EqualTo(expected.FlipV), $"sprite[{i}] FlipV mismatch at t={t}");
++                        Assert.That(actual.Blending, Is.EqualTo(expected.Blending), $"sprite[{i}] Blending mismatch at t={t}");
++
++                        Color4 expectedCol = ((SRGBColour)expected.Colour).SRGB;
++                        Assert.That(actual.ColourSrgb.R, Is.EqualTo(expectedCol.R).Within(2e-3f), $"sprite[{i}] R mismatch at t={t}");
++                        Assert.That(actual.ColourSrgb.G, Is.EqualTo(expectedCol.G).Within(2e-3f), $"sprite[{i}] G mismatch at t={t}");
++                        Assert.That(actual.ColourSrgb.B, Is.EqualTo(expectedCol.B).Within(2e-3f), $"sprite[{i}] B mismatch at t={t}");
++                    }
++
++                    return true;
++                });
++            }
++        }
++
++        [Test]
++        public void TestMixedLayerPreservesPainterOrder()
++        {
++            TestDrawableStoryboard compiledStoryboard = null!;
++
++            AddStep("create mixed layer with compiled runs and triggered sprite", () =>
++            {
++                var sb = new TestStoryboard();
++                var layer = sb.GetLayer("Background");
++
++                var s1 = new StoryboardSprite(StoryboardElementSource.Beatmap, "test", Anchor.Centre, Vector2.Zero);
++                s1.Commands.AddAlpha(Easing.None, 0, 5000, 1, 1);
++
++                var s2 = new StoryboardSprite(StoryboardElementSource.Beatmap, "test", Anchor.Centre, Vector2.Zero);
++                s2.Commands.AddAlpha(Easing.None, 0, 5000, 1, 1);
++
++                var triggered = new StoryboardSprite(StoryboardElementSource.Beatmap, "test", Anchor.Centre, Vector2.Zero);
++                triggered.Commands.AddAlpha(Easing.None, 0, 5000, 1, 1);
++                triggered.AddTriggerGroup("Passing", 0, 5000, 0).AddFlipH(Easing.None, 0, 0, true, true);
++
++                var s3 = new StoryboardSprite(StoryboardElementSource.Beatmap, "test", Anchor.Centre, Vector2.Zero);
++                s3.Commands.AddAlpha(Easing.None, 0, 5000, 1, 1);
++
++                layer.Add(s1);
++                layer.Add(s2);
++                layer.Add(triggered);
++                layer.Add(s3);
++
++                compiledStoryboard = new TestDrawableStoryboard(sb, useCompiled: true);
++                Child = compiledStoryboard;
++            });
++
++            AddAssert("layer splits into batch, triggered drawable, batch in exact order", () =>
++            {
++                var bgLayer = compiledStoryboard.Children.Single(l => l.Layer.Name == "Background");
++                var elements = bgLayer.ChildrenOfType<DrawableStoryboardLayer.LayerElementContainer>().Single().Elements.ToList();
++
++                Assert.That(elements.Count, Is.EqualTo(3));
++                Assert.That(elements[0], Is.InstanceOf<CompiledStoryboardSpriteBatch>());
++                Assert.That(elements[1], Is.InstanceOf<DrawableStoryboardSprite>());
++                Assert.That(elements[2], Is.InstanceOf<CompiledStoryboardSpriteBatch>());
++                return true;
++            });
++        }
++
++        private static List<StoryboardSprite> createParityTestSprites()
++        {
++            var list = new List<StoryboardSprite>();
++
++            // 0: Eased position, scale, rotation, colour interpolation, alpha overflow flicker.
++            var s0 = new StoryboardSprite(StoryboardElementSource.Beatmap, "test", Anchor.TopLeft, new Vector2(10, 20));
++            s0.Commands.AddAlpha(Easing.None, 0, 2000, 0.2f, 1.8f);
++            s0.Commands.AddX(Easing.OutBounce, 500, 1500, 100, 500);
++            s0.Commands.AddY(Easing.OutQuint, 500, 1500, 50, 300);
++            s0.Commands.AddScale(Easing.InOutQuad, 0, 2000, 0.5f, 2.0f);
++            s0.Commands.AddRotation(Easing.InCubic, 250, 1750, -0.5f, 1.5f);
++            s0.Commands.AddColour(Easing.OutSine, 0, 2000, Color4.Red, Color4.CornflowerBlue);
++            list.Add(s0);
++
++            // 1: Multi-iteration loop + plain command before loop on same property.
++            var s1 = new StoryboardSprite(StoryboardElementSource.Beatmap, "test", Anchor.Centre, new Vector2(320, 240));
++            s1.Commands.AddAlpha(Easing.None, 0, 5000, 1, 1);
++            s1.Commands.AddScale(Easing.None, 0, 500, 0.25f, 1.0f);
++            var loop1 = s1.AddLoopingGroup(500, 4);
++            loop1.AddScale(Easing.OutQuad, 0, 400, 1.0f, 1.5f);
++            loop1.AddScale(Easing.InQuad, 400, 1000, 1.5f, 1.0f);
++            loop1.AddY(Easing.None, 0, 500, 100, 240);
++            loop1.AddY(Easing.None, 500, 1000, 240, 100);
++            list.Add(s1);
++
++            // 2: Zero-duration loop with rewind before start time.
++            var s2 = new StoryboardSprite(StoryboardElementSource.Beatmap, "test", Anchor.Centre, new Vector2(320, 240));
++            s2.Commands.AddAlpha(Easing.None, 0, 4000, 1, 1);
++            var zeroLoop = s2.AddLoopingGroup(1000, 10000);
++            zeroLoop.AddY(Easing.None, 0, 0, 100, 240);
++            list.Add(s2);
++
++            // 3: Temporary, back-to-back, and permanent parameter commands (Blending, FlipH, FlipV) + negative VectorScale.
++            var s3 = new StoryboardSprite(StoryboardElementSource.Beatmap, "test", Anchor.TopRight, new Vector2(200, 100));
++            s3.Commands.AddAlpha(Easing.None, 0, 4000, 1, 1);
++            s3.Commands.AddVectorScale(Easing.None, 0, 2000, new Vector2(-1.5f, 1f), new Vector2(1.5f, -1f));
++            s3.Commands.AddFlipH(Easing.None, 500, 1000, true, false);
++            s3.Commands.AddFlipH(Easing.None, 1000, 2000, true, false); // touching boundary at t=1000
++            s3.Commands.AddFlipV(Easing.None, 1000, 1000, true, true);  // permanent
++            s3.Commands.AddBlendingParameters(Easing.None, 750, 1750, BlendingParameters.Additive, BlendingParameters.Inherit);
++            list.Add(s3);
++
++            // 4: 10,000-iteration loop evaluated far into the future.
++            var s4 = new StoryboardSprite(StoryboardElementSource.Beatmap, "test", Anchor.Centre, new Vector2(0, 0));
++            s4.Commands.AddAlpha(Easing.None, 0, 20000, 1, 1);
++            var longLoop = s4.AddLoopingGroup(200, 10000);
++            longLoop.AddX(Easing.None, 0, 60, 10, 90);
++            longLoop.AddX(Easing.None, 60, 120, 90, 10);
++            list.Add(s4);
++
++            // A later position command interrupts the previous one, even after the second command ends.
++            var overlap = new StoryboardSprite(StoryboardElementSource.Beatmap, "test", Anchor.BottomLeft, Vector2.Zero);
++            overlap.Commands.AddScale(Easing.None, 0, 5000, -2, -1);
++            overlap.Commands.AddX(Easing.None, 0, 3000, 10, 100);
++            overlap.Commands.AddX(Easing.None, 500, 1000, 200, 350);
++            overlap.Commands.AddY(Easing.None, 750, 750, 240, 300);
++            Assert.That(StoryboardTimeline.CanCompile(overlap), Is.True);
++            list.Add(overlap);
++
++            // Scale transforms interpolate in single precision, so the sprite is hidden before the command ends.
++            var easedToZero = new StoryboardSprite(StoryboardElementSource.Beatmap, "test", Anchor.Centre, new Vector2(320, 240));
++            easedToZero.Commands.AddScale(Easing.OutQuint, 0, 1000, 1, 0);
++            list.Add(easedToZero);
++
++            // The combined draw scale underflows to zero even though neither factor is zero.
++            var underflow = new StoryboardSprite(StoryboardElementSource.Beatmap, "test", Anchor.Centre, new Vector2(320, 240));
++            underflow.Commands.AddScale(Easing.None, 0, 5000, 1e-30f, 1e-30f);
++            underflow.Commands.AddVectorScale(Easing.None, 0, 5000, new Vector2(1e-30f, 1), new Vector2(1e-30f, 1));
++            list.Add(underflow);
++
++            // Parameter commands inside a repeating loop apply on every iteration.
++            var loopedParameters = new StoryboardSprite(StoryboardElementSource.Beatmap, "test", Anchor.TopLeft, new Vector2(100, 100));
++            loopedParameters.Commands.AddAlpha(Easing.None, 0, 5000, 1, 1);
++            var parameterLoop = loopedParameters.AddLoopingGroup(500, 3);
++            parameterLoop.AddFlipH(Easing.None, 0, 300, true, false);
++            parameterLoop.AddBlendingParameters(Easing.None, 500, 600, BlendingParameters.Additive, BlendingParameters.Inherit);
++            parameterLoop.AddX(Easing.None, 0, 800, 0, 100);
++            Assert.That(StoryboardTimeline.CanCompile(loopedParameters), Is.True);
++            list.Add(loopedParameters);
++
++            return list;
++        }
++
++        private class CustomStoryboardSprite : StoryboardSprite
++        {
++            public CustomStoryboardSprite()
++                : base(StoryboardElementSource.Beatmap, "custom.png", Anchor.Centre, Vector2.Zero)
++            {
++            }
++        }
++
++        private partial class TestStoryboard : Storyboard
++        {
++            public override string GetStoragePathFromStoryboardPath(string path) => path;
++        }
++
++        private partial class TestDrawableStoryboard : DrawableStoryboard
++        {
++            protected override bool UseCompiledRendering { get; }
++
++            public TestDrawableStoryboard(Storyboard storyboard, bool useCompiled)
++                : base(storyboard)
++            {
++                UseCompiledRendering = useCompiled;
++            }
++
++            protected override IResourceStore<byte[]> CreateResourceLookupStore() => new AlwaysTextureStore();
++
++            private sealed class AlwaysTextureStore : IResourceStore<byte[]>
++            {
++                private const string test_image = "Resources/Textures/test-image.png";
++                private readonly DllResourceStore store = TestResources.GetStore();
++
++                public void Dispose() => store.Dispose();
++                public byte[] Get(string name) => store.Get(test_image);
++                public Task<byte[]> GetAsync(string name, CancellationToken cancellationToken = default) => store.GetAsync(test_image, cancellationToken);
++                public Stream GetStream(string name) => store.GetStream(test_image);
++                public IEnumerable<string> GetAvailableResources() => store.GetAvailableResources();
++            }
++        }
++    }
++}
+diff --git a/osu.Game.Tests/Visual/Gameplay/TestSceneDrawableStoryboardSprite.cs b/osu.Game.Tests/Visual/Gameplay/TestSceneDrawableStoryboardSprite.cs
+index a835409654..86a2d5e63f 100644
+--- a/osu.Game.Tests/Visual/Gameplay/TestSceneDrawableStoryboardSprite.cs
++++ b/osu.Game.Tests/Visual/Gameplay/TestSceneDrawableStoryboardSprite.cs
+@@ -463,6 +463,8 @@ private partial class TestDrawableStoryboard : DrawableStoryboard
+             {
+                 private readonly bool provideResources;
+ 
++                protected override bool UseCompiledRendering => false;
++
+                 public TestDrawableStoryboard(TestStoryboard storyboard, IReadOnlyList<Mod>? mods)
+                     : base(storyboard, mods)
+                 {
+diff --git a/osu.Game.Tests/Visual/Gameplay/TestSceneStoryboardCommands.cs b/osu.Game.Tests/Visual/Gameplay/TestSceneStoryboardCommands.cs
+index 6ee54a66cb..01675eadc7 100644
+--- a/osu.Game.Tests/Visual/Gameplay/TestSceneStoryboardCommands.cs
++++ b/osu.Game.Tests/Visual/Gameplay/TestSceneStoryboardCommands.cs
+@@ -273,6 +273,8 @@ private partial class TestDrawableStoryboard : DrawableStoryboard
+             {
+                 private readonly bool alwaysProvideTexture;
+ 
++                protected override bool UseCompiledRendering => false;
++
+                 public TestDrawableStoryboard(TestStoryboard storyboard, IReadOnlyList<Mod>? mods)
+                     : base(storyboard, mods)
+                 {
+diff --git a/osu.Game/Storyboards/Drawables/CompiledStoryboardSpriteBatch.cs b/osu.Game/Storyboards/Drawables/CompiledStoryboardSpriteBatch.cs
+new file mode 100644
+index 0000000000..d3a4ca46a9
+--- /dev/null
++++ b/osu.Game/Storyboards/Drawables/CompiledStoryboardSpriteBatch.cs
+@@ -0,0 +1,1106 @@
++// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
++// See the LICENCE file in the repository root for full licence text.
++
++using System;
++using System.Collections.Generic;
++using System.Diagnostics;
++using System.IO;
++using System.Runtime.CompilerServices;
++using System.Runtime.ExceptionServices;
++using System.Runtime.InteropServices;
++using System.Threading;
++using osu.Framework.Allocation;
++using osu.Framework.Extensions.Color4Extensions;
++using osu.Framework.Graphics;
++using osu.Framework.Graphics.Colour;
++using osu.Framework.Graphics.Primitives;
++using osu.Framework.Graphics.Rendering;
++using osu.Framework.Graphics.Shaders;
++using osu.Framework.Graphics.Textures;
++using osu.Framework.Utils;
++using osu.Game.Skinning;
++using osuTK;
++using osuTK.Graphics;
++using static osu.Game.Storyboards.Drawables.StoryboardTimeline;
++
++namespace osu.Game.Storyboards.Drawables
++{
++    /// <summary>
++    /// Renders a contiguous painter-order run of compiled storyboard sprites and animations through a single <see cref="Drawable"/> and <see cref="DrawNode"/>.
++    /// </summary>
++    internal sealed partial class CompiledStoryboardSpriteBatch : Drawable
++    {
++        private IReadOnlyList<StoryboardSprite>? sourceSprites;
++
++        private StoryboardTimeline timeline = null!;
++        private CompiledStoryboardDrawState drawState = null!;
++        private ResolvedTextureEntry[] resolvedTextures = null!;
++        private IShader textureShader = null!;
++
++        private double lastInvalidatedTime = double.NaN;
++        private RectangleF currentMaskingBounds;
++        private bool hasMaskingBounds;
++        private volatile bool texturesDirty;
++        private ISkinSource? skin;
++
++        [Resolved]
++        private TextureStore textureStore { get; set; } = null!;
++
++        public override bool RemoveWhenNotAlive => false;
++
++        public CompiledStoryboardSpriteBatch(IReadOnlyList<StoryboardSprite> sprites)
++        {
++            sourceSprites = sprites;
++            RelativeSizeAxes = Axes.Both;
++            AlwaysPresent = true;
++        }
++
++        [BackgroundDependencyLoader]
++        private void load(ShaderManager shaders, Storyboard storyboard, ISkinSource skin, CancellationToken? cancellationToken)
++        {
++            textureShader = shaders.Load(VertexShaderDescriptor.TEXTURE_2, FragmentShaderDescriptor.TEXTURE);
++            timeline = StoryboardTimeline.Compile(sourceSprites!, cancellationToken);
++            sourceSprites = null;
++
++            drawState = new CompiledStoryboardDrawState(timeline);
++
++            if (storyboard.UseSkinSprites)
++            {
++                this.skin = skin;
++                skin.SourceChanged += onSkinSourceChanged;
++            }
++
++            try
++            {
++                resolvedTextures = resolveTextures();
++            }
++            catch
++            {
++                unsubscribeFromSkin();
++                throw;
++            }
++        }
++
++        // A source change can arrive during background load. Only the update thread replaces the
++        // loaded table, so each draw node can keep its snapshot until the next ApplyState.
++        private void onSkinSourceChanged() => texturesDirty = true;
++
++        private void unsubscribeFromSkin()
++        {
++            if (skin == null)
++                return;
++
++            skin.SourceChanged -= onSkinSourceChanged;
++            skin = null;
++        }
++
++        private ResolvedTextureEntry[] resolveTextures()
++        {
++            var descriptors = timeline.Textures;
++            var entries = new ResolvedTextureEntry[descriptors.Length];
++
++            for (int i = 0; i < descriptors.Length; i++)
++            {
++                ref readonly TextureDescriptor desc = ref descriptors[i];
++
++                if (!desc.IsAnimation)
++                {
++                    Texture? tex = skin?.GetTexture(desc.Path, WrapMode.ClampToEdge, WrapMode.ClampToEdge)
++                                   ?? textureStore.Get(desc.Path, WrapMode.ClampToEdge, WrapMode.ClampToEdge);
++
++                    entries[i] = new ResolvedTextureEntry(tex);
++                }
++                else
++                {
++                    Texture?[]? frames = null;
++
++                    if (skin != null)
++                    {
++                        var skinTextures = skin.GetTextures(Path.ChangeExtension(desc.Path, null), default, default, true, string.Empty, null, out _);
++                        if (skinTextures.Length > 0)
++                            frames = skinTextures;
++                    }
++
++                    if (frames == null)
++                    {
++                        frames = new Texture?[desc.FrameCount];
++                        for (int f = 0; f < desc.FrameCount; f++)
++                            frames[f] = textureStore.Get(desc.Path.Replace(".", $"{f}."));
++                    }
++
++                    var resolvedFrames = new ResolvedTexture[frames.Length];
++                    for (int f = 0; f < frames.Length; f++)
++                        resolvedFrames[f] = new ResolvedTexture(frames[f]);
++
++                    entries[i] = new ResolvedTextureEntry(resolvedFrames, desc.WithFrameCount(resolvedFrames.Length));
++                }
++            }
++
++            return entries;
++        }
++
++        protected override bool ComputeIsMaskedAway(RectangleF maskingBounds)
++        {
++            // Storyboard sprites frequently sit outside the 640x480 ElementContainer (e.g. widescreen 16:9).
++            // Capture the inherited masking bounds for per-sprite culling instead of discarding the entire batch.
++            if (!hasMaskingBounds || currentMaskingBounds != maskingBounds)
++            {
++                currentMaskingBounds = maskingBounds;
++                hasMaskingBounds = true;
++                Invalidate(Invalidation.DrawNode);
++            }
++
++            return false;
++        }
++
++        protected override void Update()
++        {
++            base.Update();
++
++            double now = Time.Current;
++            if (texturesDirty)
++            {
++                texturesDirty = false;
++                resolvedTextures = resolveTextures();
++            }
++            else if (now == lastInvalidatedTime)
++                return;
++
++            lastInvalidatedTime = now;
++            Invalidate(Invalidation.DrawNode);
++        }
++
++        protected override DrawNode CreateDrawNode() => new CompiledStoryboardDrawNode(this);
++
++        protected override void Dispose(bool isDisposing)
++        {
++            unsubscribeFromSkin();
++            base.Dispose(isDisposing);
++        }
++
++        internal static ColourInfo ApplyParentGradient(ColourInfo parentColour, in Quad screenQuad, in Matrix3 screenToParent, Vector2 parentSize, Color4 colour)
++        {
++            // Match Drawable's gradient interpolation in normalised parent space, including flips and rotation.
++            Quad local = screenQuad * screenToParent;
++            parentColour.ApplyChild(ColourInfo.SingleColour(colour), new Quad(
++                Vector2.Divide(local.TopLeft, parentSize),
++                Vector2.Divide(local.TopRight, parentSize),
++                Vector2.Divide(local.BottomLeft, parentSize),
++                Vector2.Divide(local.BottomRight, parentSize)));
++            return parentColour;
++        }
++
++        private readonly struct ResolvedTexture
++        {
++            public readonly Texture? Texture;
++            public readonly float DisplayWidth;
++            public readonly float DisplayHeight;
++
++            public ResolvedTexture(Texture? texture)
++            {
++                Texture = texture;
++                DisplayWidth = texture?.DisplayWidth ?? 0;
++                DisplayHeight = texture?.DisplayHeight ?? 0;
++            }
++        }
++
++        private readonly struct ResolvedTextureEntry
++        {
++            public readonly ResolvedTexture Single;
++            public readonly ResolvedTexture[]? Frames;
++            public readonly TextureDescriptor Animation;
++
++            public ResolvedTextureEntry(Texture? texture)
++            {
++                Single = new ResolvedTexture(texture);
++                Frames = null;
++            }
++
++            public ResolvedTextureEntry(ResolvedTexture[] frames, TextureDescriptor animation)
++            {
++                Single = default;
++                Frames = frames;
++                Animation = animation;
++            }
++        }
++
++        private readonly struct QuadRun
++        {
++            public readonly Texture Texture;
++            public readonly int BlendingIndex;
++            public readonly int Start;
++            public readonly int Count;
++
++            public QuadRun(Texture texture, int blendingIndex, int start, int count)
++            {
++                Texture = texture;
++                BlendingIndex = blendingIndex;
++                Start = start;
++                Count = count;
++            }
++        }
++
++        private sealed class QuadRunSlice
++        {
++            public readonly TexturedQuad2D[] Quads;
++            public readonly QuadRun[] Runs;
++            public int RunCount;
++
++            public QuadRunSlice(int capacity)
++            {
++                Quads = new TexturedQuad2D[capacity];
++                Runs = new QuadRun[capacity];
++            }
++        }
++
++        /// <summary>
++        /// Persistent, zero-allocation background workers for evaluating large compiled storyboard batches in parallel.
++        /// Uses a cache-line-padded generation counter with adaptive spinning: stays warm during high-FPS bursts and parks cleanly when idle.
++        /// </summary>
++        private static class WorkerPool
++        {
++            // Total concurrent workers including the calling draw thread.
++            public static readonly int MaxWorkers = Environment.ProcessorCount <= 2
++                ? 1
++                : Math.Clamp(Environment.ProcessorCount / 2, 2, 6);
++
++            private static readonly long burst_gap_threshold_ticks = Stopwatch.Frequency / 500; // 2.0 ms
++            private static readonly long burst_spin_ticks = (Stopwatch.Frequency * 3) / 2000;   // 1.5 ms
++            private static readonly long idle_spin_ticks = Stopwatch.Frequency / 20000;         // 0.05 ms
++
++            private static readonly object dispatch_lock = new object();
++            private static readonly object park_lock = new object();
++            private static Exception? workerException;
++
++            private static PaddedLong jobGeneration;
++            private static PaddedInt remainingWorkers;
++            private static PaddedInt parkedWorkers;
++
++            private static CompiledStoryboardDrawState? currentTarget;
++
++            static WorkerPool()
++            {
++                int bgCount = MaxWorkers - 1;
++                for (int i = 0; i < bgCount; i++)
++                {
++                    int workerIndex = i + 1;
++                    var thread = new Thread(workerLoop)
++                    {
++                        IsBackground = true,
++                        Name = $"StoryboardWorker-{workerIndex}",
++                    };
++                    thread.UnsafeStart(workerIndex);
++                }
++            }
++
++            public static void Run(CompiledStoryboardDrawState state)
++            {
++                lock (dispatch_lock)
++                {
++                    if (currentTarget != null)
++                        throw new InvalidOperationException("Storyboard worker dispatch cannot be nested.");
++
++                    // Every generation uses all workers. No worker can miss a job or observe the
++                    // next target until its slice is complete and it has decremented the counter.
++                    currentTarget = state;
++                    remainingWorkers.Value = MaxWorkers - 1;
++                    Volatile.Write(ref jobGeneration.Value, jobGeneration.Value + 1);
++
++                    // Pair with the parkedWorkers increment before the generation read in workerLoop.
++                    Interlocked.MemoryBarrier();
++                    if (Volatile.Read(ref parkedWorkers.Value) > 0)
++                    {
++                        lock (park_lock)
++                            Monitor.PulseAll(park_lock);
++                    }
++
++                    Exception? failure;
++                    try
++                    {
++                        state.EvaluateSliceToRuns(0);
++                    }
++                    finally
++                    {
++                        int spins = 0;
++                        while (Volatile.Read(ref remainingWorkers.Value) != 0)
++                        {
++                            if (spins++ < 16000)
++                                Thread.SpinWait(4);
++                            else
++                                Thread.Yield();
++                        }
++
++                        currentTarget = null;
++                        failure = workerException;
++                        workerException = null;
++                    }
++
++                    if (failure != null)
++                        ExceptionDispatchInfo.Throw(failure);
++                }
++            }
++
++            private static void workerLoop(object? arg)
++            {
++                int workerIndex = (int)arg!;
++                long lastGen = 0;
++                long lastWorkDoneTs = 0;
++                bool inBurst = false;
++
++                while (true)
++                {
++                    long gen = Volatile.Read(ref jobGeneration.Value);
++                    if (gen == lastGen)
++                    {
++                        long spinBudget = inBurst ? burst_spin_ticks : idle_spin_ticks;
++                        long spinStart = Stopwatch.GetTimestamp();
++                        int iter = 0;
++
++                        while ((gen = Volatile.Read(ref jobGeneration.Value)) == lastGen)
++                        {
++                            Thread.SpinWait(4);
++                            if ((++iter & 63) == 0 && Stopwatch.GetTimestamp() - spinStart >= spinBudget)
++                                break;
++                        }
++
++                        if (gen == lastGen)
++                        {
++                            inBurst = false;
++
++                            lock (park_lock)
++                            {
++                                Interlocked.Increment(ref parkedWorkers.Value);
++                                try
++                                {
++                                    while ((gen = Volatile.Read(ref jobGeneration.Value)) == lastGen)
++                                        Monitor.Wait(park_lock);
++                                }
++                                finally
++                                {
++                                    Interlocked.Decrement(ref parkedWorkers.Value);
++                                }
++                            }
++                        }
++                    }
++
++                    lastGen = gen;
++
++                    long now = Stopwatch.GetTimestamp();
++                    inBurst = lastWorkDoneTs != 0 && now - lastWorkDoneTs <= burst_gap_threshold_ticks;
++
++                    try
++                    {
++                        currentTarget!.EvaluateSliceToRuns(workerIndex);
++                    }
++                    catch (Exception ex)
++                    {
++                        Interlocked.CompareExchange(ref workerException, ex, null);
++                    }
++                    finally
++                    {
++                        Interlocked.Decrement(ref remainingWorkers.Value);
++                        lastWorkDoneTs = Stopwatch.GetTimestamp();
++                    }
++                }
++            }
++
++            [StructLayout(LayoutKind.Explicit, Size = 128)]
++            private struct PaddedLong
++            {
++                [FieldOffset(64)]
++                public long Value;
++            }
++
++            [StructLayout(LayoutKind.Explicit, Size = 128)]
++            private struct PaddedInt
++            {
++                [FieldOffset(64)]
++                public int Value;
++            }
++        }
++
++        /// <summary>
++        /// Mutable scratch buffers and alive-set tracking owned exclusively by the draw thread and shared across the 3 triple-buffered draw nodes.
++        /// Pre-sized once at load time from <see cref="StoryboardTimeline.PeakActiveCount"/> to eliminate mid-playback resizes and GC stalls.
++        /// </summary>
++        private sealed class CompiledStoryboardDrawState
++        {
++            public const int PARALLEL_THRESHOLD = 1024;
++
++            private readonly StoryboardTimeline timeline;
++            private readonly ulong[] aliveBits;
++            private int eventCursor;
++            private bool hasCursorTime;
++
++            private readonly int[] activeIndices;
++            private int activeCount;
++
++            private readonly QuadRunSlice[] slices;
++            private readonly int[] sliceStarts;
++            private readonly int[] sliceEnds;
++
++            private readonly Color4[] tintedPalette;
++            private Color4 cachedParentRgb;
++            private bool hasCachedParentRgb;
++
++            // Current frame evaluation parameters read by worker threads during WorkerPool.Run.
++            private double evalTime;
++            private Matrix3 evalMatrix;
++            private bool evalAxisAligned;
++            private Color4 evalParentSrgb;
++            private Color4 evalParentLinearRgb;
++            private float evalParentAlpha;
++            private bool evalParentIsWhite;
++            private RectangleF evalMaskBounds;
++            private bool evalUseMaskBounds;
++            private ResolvedTextureEntry[] evalTextures = null!;
++
++            public CompiledStoryboardDrawState(StoryboardTimeline timeline)
++            {
++                this.timeline = timeline;
++                int wordCount = (timeline.Elements.Length + 63) >> 6;
++                aliveBits = new ulong[wordCount];
++
++                int peak = timeline.PeakActiveCount;
++                activeIndices = peak > 0 ? new int[peak] : Array.Empty<int>();
++                tintedPalette = new Color4[timeline.ConstantSrgbColours.Length];
++
++                if (peak == 0)
++                {
++                    slices = Array.Empty<QuadRunSlice>();
++                    sliceStarts = Array.Empty<int>();
++                    sliceEnds = Array.Empty<int>();
++                    return;
++                }
++
++                // The first access to WorkerPool starts its threads, so this happens during background load rather than on the first heavy draw frame.
++                int workerCount = peak >= PARALLEL_THRESHOLD ? WorkerPool.MaxWorkers : 1;
++                slices = new QuadRunSlice[workerCount];
++                sliceStarts = new int[workerCount];
++                sliceEnds = new int[workerCount];
++
++                int perWorkerCap = (peak + workerCount - 1) / workerCount;
++                int slice0Cap = workerCount > 1 ? Math.Max(perWorkerCap, Math.Min(peak, PARALLEL_THRESHOLD)) : peak;
++                slices[0] = new QuadRunSlice(slice0Cap);
++                for (int w = 1; w < workerCount; w++)
++                    slices[w] = new QuadRunSlice(perWorkerCap);
++            }
++
++            public void Draw(
++                IRenderer renderer,
++                IShader shader,
++                double time,
++                in DrawInfo parentDrawInfo,
++                Vector2 parentSize,
++                in ColourInfo parentColour,
++                in BlendingParameters parentBlending,
++                in RectangleF maskingBounds,
++                bool useMaskBounds,
++                ResolvedTextureEntry[] textureTable)
++            {
++                if (timeline.Elements.Length == 0 || (useMaskBounds && (maskingBounds.Width <= 0 || maskingBounds.Height <= 0)))
++                    return;
++
++                updateAliveSet(time);
++                if (activeCount == 0)
++                    return;
++
++                bool hasSingleParentColour = parentColour.TryExtractSingleColour(out SRGBColour singleParent);
++                Color4 parentSrgb = hasSingleParentColour ? singleParent.SRGB : Color4.White;
++
++                bool parentIsWhite = parentSrgb.R == 1f && parentSrgb.G == 1f && parentSrgb.B == 1f;
++                Color4 parentLinearRgb = parentIsWhite ? Color4.White : parentSrgb.ToLinear();
++                ensureTintedPalette(parentSrgb, parentLinearRgb, parentIsWhite);
++
++                evalTime = time;
++                evalMatrix = parentDrawInfo.Matrix;
++                evalAxisAligned = evalMatrix.M12 == 0f && evalMatrix.M21 == 0f;
++                evalParentSrgb = parentSrgb;
++                evalParentLinearRgb = parentLinearRgb;
++                evalParentAlpha = parentSrgb.A;
++                evalParentIsWhite = parentIsWhite;
++                evalMaskBounds = maskingBounds;
++                evalUseMaskBounds = useMaskBounds;
++                evalTextures = textureTable;
++
++                int sliceCount = activeCount >= PARALLEL_THRESHOLD ? slices.Length : 1;
++                if (hasSingleParentColour)
++                {
++                    if (sliceCount == 1)
++                    {
++                        sliceStarts[0] = 0;
++                        sliceEnds[0] = activeCount;
++                        EvaluateSliceToRuns(0);
++                    }
++                    else
++                    {
++                        int chunk = (activeCount + sliceCount - 1) / sliceCount;
++                        for (int w = 0; w < sliceCount; w++)
++                        {
++                            int s = w * chunk;
++                            sliceStarts[w] = s;
++                            sliceEnds[w] = Math.Min(s + chunk, activeCount);
++                        }
++
++                        WorkerPool.Run(this);
++                    }
++                }
++
++                shader.Bind();
++                try
++                {
++                    if (hasSingleParentColour)
++                        submitSliceRuns(renderer, sliceCount, in parentBlending);
++                    else
++                        evaluateAndSubmitGradient(renderer, in parentColour, in parentBlending, in parentDrawInfo.MatrixInverse, parentSize);
++                }
++                finally
++                {
++                    renderer.SetBlend(parentBlending);
++                    shader.Unbind();
++                }
++            }
++
++            private void ensureTintedPalette(Color4 parentSrgb, Color4 parentLinearRgb, bool parentIsWhite)
++            {
++                Color4 key = new Color4(parentSrgb.R, parentSrgb.G, parentSrgb.B, 1f);
++                if (hasCachedParentRgb && key == cachedParentRgb)
++                    return;
++
++                cachedParentRgb = key;
++                hasCachedParentRgb = true;
++
++                Color4[] srgb = timeline.ConstantSrgbColours;
++                Color4[] linear = timeline.ConstantLinearColours;
++
++                for (int i = 0; i < srgb.Length; i++)
++                    tintedPalette[i] = StoryboardTimelineEvaluator.Tint(srgb[i], linear[i], parentSrgb, parentLinearRgb, parentIsWhite);
++            }
++
++            private void updateAliveSet(double time)
++            {
++                LifetimeEvent[] events = timeline.LifetimeEvents;
++                int eventLen = events.Length;
++
++                if (!hasCursorTime)
++                {
++                    rebuildAliveSet(time);
++                    hasCursorTime = true;
++                    extractActiveIndices();
++                    return;
++                }
++
++                // Fast path for steady sequential playback: no lifetime boundary crossed since previous frame.
++                if ((eventCursor == eventLen || events[eventCursor].Time > time)
++                    && (eventCursor == 0 || events[eventCursor - 1].Time <= time))
++                {
++                    return;
++                }
++
++                int targetCursor = findUpperBound(events, time);
++                if (targetCursor == eventCursor)
++                    return;
++
++                int delta = Math.Abs(targetCursor - eventCursor);
++
++                if (delta > timeline.Elements.Length / 2)
++                {
++                    rebuildAliveSet(time, targetCursor);
++                }
++                else if (targetCursor > eventCursor)
++                {
++                    for (int i = eventCursor; i < targetCursor; i++)
++                    {
++                        ref readonly LifetimeEvent ev = ref events[i];
++                        int idx = ev.ElementIndex;
++                        if (!ev.IsExit)
++                            aliveBits[idx >> 6] |= 1UL << (idx & 63);
++                        else
++                            aliveBits[idx >> 6] &= ~(1UL << (idx & 63));
++                    }
++
++                    eventCursor = targetCursor;
++                }
++                else
++                {
++                    for (int i = eventCursor - 1; i >= targetCursor; i--)
++                    {
++                        ref readonly LifetimeEvent ev = ref events[i];
++                        int idx = ev.ElementIndex;
++                        if (!ev.IsExit)
++                            aliveBits[idx >> 6] &= ~(1UL << (idx & 63));
++                        else
++                            aliveBits[idx >> 6] |= 1UL << (idx & 63);
++                    }
++
++                    eventCursor = targetCursor;
++                }
++
++                extractActiveIndices();
++            }
++
++            private void rebuildAliveSet(double time, int precomputedCursor = -1)
++            {
++                Array.Clear(aliveBits);
++                CompiledElement[] elems = timeline.Elements;
++
++                for (int i = 0; i < elems.Length; i++)
++                {
++                    if (elems[i].RenderStartTime <= time && time < elems[i].RenderEndTime)
++                        aliveBits[i >> 6] |= 1UL << (i & 63);
++                }
++
++                eventCursor = precomputedCursor >= 0 ? precomputedCursor : findUpperBound(timeline.LifetimeEvents, time);
++            }
++
++            private static int findUpperBound(LifetimeEvent[] events, double time)
++            {
++                int lo = 0;
++                int hi = events.Length;
++
++                while (lo < hi)
++                {
++                    int mid = lo + ((hi - lo) >> 1);
++                    if (events[mid].Time <= time)
++                        lo = mid + 1;
++                    else
++                        hi = mid;
++                }
++
++                return lo;
++            }
++
++            private void extractActiveIndices()
++            {
++                int dst = 0;
++                int[] indices = activeIndices;
++
++                for (int w = 0; w < aliveBits.Length; w++)
++                {
++                    ulong word = aliveBits[w];
++                    int baseIdx = w << 6;
++
++                    while (word != 0)
++                    {
++                        int bit = System.Numerics.BitOperations.TrailingZeroCount(word);
++                        indices[dst++] = baseIdx + bit;
++                        word &= word - 1;
++                    }
++                }
++
++                activeCount = dst;
++            }
++
++            internal void EvaluateSliceToRuns(int workerIndex)
++            {
++                int start = sliceStarts[workerIndex];
++                int end = sliceEnds[workerIndex];
++                QuadRunSlice slice = slices[workerIndex];
++
++                if (start >= end)
++                {
++                    slice.RunCount = 0;
++                    return;
++                }
++
++                CompiledElement[] elems = timeline.Elements;
++                int[] indices = activeIndices;
++                Color4[] palette = tintedPalette;
++                ResolvedTextureEntry[] textures = evalTextures;
++                TexturedQuad2D[] outQuads = slice.Quads;
++                QuadRun[] outRuns = slice.Runs;
++
++                double time = evalTime;
++                Matrix3 m = evalMatrix;
++                bool axisAligned = evalAxisAligned;
++                Color4 parentSrgb = evalParentSrgb;
++                Color4 parentLinearRgb = evalParentLinearRgb;
++                float parentAlpha = evalParentAlpha;
++                bool parentIsWhite = evalParentIsWhite;
++
++                bool useMaskBounds = evalUseMaskBounds;
++                float maskLeft = evalMaskBounds.Left - Precision.FLOAT_EPSILON;
++                float maskRight = evalMaskBounds.Right + Precision.FLOAT_EPSILON;
++                float maskTop = evalMaskBounds.Top - Precision.FLOAT_EPSILON;
++                float maskBottom = evalMaskBounds.Bottom + Precision.FLOAT_EPSILON;
++
++                int quadCount = 0;
++                int runCount = 0;
++                Texture? runTexture = null;
++                int runBlendIdx = -1;
++                int runStart = 0;
++
++                for (int i = start; i < end; i++)
++                {
++                    ref readonly CompiledElement elem = ref elems[indices[i]];
++                    Texture? tex = evaluateQuad(
++                        in elem, time, in m, axisAligned,
++                        useMaskBounds, maskLeft, maskRight, maskTop, maskBottom,
++                        palette, parentSrgb, parentLinearRgb, parentAlpha, parentIsWhite,
++                        textures, ref outQuads[quadCount]);
++
++                    if (tex == null)
++                        continue;
++
++                    int blendIdx = evaluateBlendingIndex(in elem, time);
++
++                    if (runTexture != null && (!ReferenceEquals(tex, runTexture) || blendIdx != runBlendIdx))
++                    {
++                        outRuns[runCount++] = new QuadRun(runTexture, runBlendIdx, runStart, quadCount - runStart);
++                        runStart = quadCount;
++                    }
++
++                    runTexture = tex;
++                    runBlendIdx = blendIdx;
++                    quadCount++;
++                }
++
++                if (runTexture != null && quadCount > runStart)
++                    outRuns[runCount++] = new QuadRun(runTexture, runBlendIdx, runStart, quadCount - runStart);
++
++                slice.RunCount = runCount;
++            }
++
++            private void submitSliceRuns(IRenderer renderer, int sliceCount, in BlendingParameters parentBlending)
++            {
++                BlendingParameters[] blendPalette = timeline.BlendingPalette;
++                BlendingParameters activeBlending = parentBlending;
++
++                for (int w = 0; w < sliceCount; w++)
++                {
++                    QuadRunSlice slice = slices[w];
++                    int runCount = slice.RunCount;
++                    if (runCount == 0)
++                        continue;
++
++                    QuadRun[] runs = slice.Runs;
++                    TexturedQuad2D[] quads = slice.Quads;
++
++                    for (int r = 0; r < runCount; r++)
++                    {
++                        ref readonly QuadRun run = ref runs[r];
++                        if (!run.Texture.Available)
++                            continue;
++
++                        BlendingParameters resolvedBlend = blendPalette[run.BlendingIndex];
++                        resolvedBlend.CopyFromParent(parentBlending);
++
++                        if (activeBlending != resolvedBlend)
++                        {
++                            renderer.SetBlend(resolvedBlend);
++                            activeBlending = resolvedBlend;
++                        }
++
++                        renderer.DrawTexturedQuads(run.Texture, quads.AsSpan(run.Start, run.Count));
++                    }
++                }
++            }
++
++            private void evaluateAndSubmitGradient(IRenderer renderer, in ColourInfo parentColour, in BlendingParameters parentBlending, in Matrix3 screenToParent, Vector2 parentSize)
++            {
++                CompiledElement[] elems = timeline.Elements;
++                int[] indices = activeIndices;
++                int count = activeCount;
++                Color4[] palette = tintedPalette;
++                BlendingParameters[] blendPalette = timeline.BlendingPalette;
++                ResolvedTextureEntry[] textures = evalTextures;
++
++                double time = evalTime;
++                Matrix3 m = evalMatrix;
++                bool axisAligned = evalAxisAligned;
++                bool useMaskBounds = evalUseMaskBounds;
++                float maskLeft = evalMaskBounds.Left - Precision.FLOAT_EPSILON;
++                float maskRight = evalMaskBounds.Right + Precision.FLOAT_EPSILON;
++                float maskTop = evalMaskBounds.Top - Precision.FLOAT_EPSILON;
++                float maskBottom = evalMaskBounds.Bottom + Precision.FLOAT_EPSILON;
++
++                BlendingParameters activeBlending = parentBlending;
++                TexturedQuad2D quad = default;
++
++                for (int i = 0; i < count; i++)
++                {
++                    ref readonly CompiledElement elem = ref elems[indices[i]];
++                    Texture? tex = evaluateQuad(
++                        in elem, time, in m, axisAligned,
++                        useMaskBounds, maskLeft, maskRight, maskTop, maskBottom,
++                        palette, Color4.White, Color4.White, 1f, parentIsWhite: true,
++                        textures, ref quad);
++
++                    if (tex?.Available != true)
++                        continue;
++
++                    BlendingParameters resolvedBlend = blendPalette[evaluateBlendingIndex(in elem, time)];
++                    resolvedBlend.CopyFromParent(parentBlending);
++
++                    if (activeBlending != resolvedBlend)
++                    {
++                        renderer.SetBlend(resolvedBlend);
++                        activeBlending = resolvedBlend;
++                    }
++
++                    var screenQuad = new Quad(quad.TopLeft, quad.TopRight, quad.BottomLeft, quad.BottomRight);
++                    ColourInfo combined = ApplyParentGradient(parentColour, in screenQuad, in screenToParent, parentSize, quad.Colour);
++                    renderer.DrawQuad(tex, screenQuad, combined);
++                }
++            }
++
++            /// <summary>
++            /// Evaluates the screen-space quad and colour of an element at <paramref name="time"/>.
++            /// </summary>
++            /// <returns>The texture to draw <paramref name="quad"/> with, or <c>null</c> if the element is not present or is masked away.</returns>
++            [MethodImpl(MethodImplOptions.AggressiveInlining)]
++            private Texture? evaluateQuad(
++                in CompiledElement elem,
++                double time,
++                in Matrix3 m,
++                bool axisAligned,
++                bool useMaskBounds,
++                float maskLeft,
++                float maskRight,
++                float maskTop,
++                float maskBottom,
++                Color4[] palette,
++                Color4 parentSrgb,
++                Color4 parentLinearRgb,
++                float parentAlpha,
++                bool parentIsWhite,
++                ResolvedTextureEntry[] textures,
++                ref TexturedQuad2D quad)
++            {
++                TrackMask mask = elem.AnimatedTracks;
++
++                // 1. Alpha and scale first, to skip hidden elements before evaluating geometry.
++                float alpha = EffectiveAlpha((mask & TrackMask.Alpha) != 0
++                    ? StoryboardTimelineEvaluator.EvaluateFloat(timeline, elem.GetTrackIndex(TrackMask.Alpha), elem.ConstAlpha, time)
++                    : elem.ConstAlpha);
++
++                if (alpha <= VISIBILITY_CUTOFF)
++                    return null;
++
++                float scale = (mask & TrackMask.Scale) != 0
++                    ? StoryboardTimelineEvaluator.EvaluateScale(timeline, elem.GetTrackIndex(TrackMask.Scale), elem.ConstScale, time)
++                    : elem.ConstScale;
++
++                if (scale == 0f)
++                    return null;
++
++                Vector2 vectorScale = (mask & TrackMask.VectorScale) != 0
++                    ? StoryboardTimelineEvaluator.EvaluateVector2(timeline, elem.GetTrackIndex(TrackMask.VectorScale), elem.ConstVectorScale, time)
++                    : elem.ConstVectorScale;
++
++                // Drawable.IsPresent checks the combined draw scale, which can underflow to zero.
++                float scaleX = scale * vectorScale.X;
++                float scaleY = scale * vectorScale.Y;
++
++                if (scaleX == 0f || scaleY == 0f)
++                    return null;
++
++                // 2. Position.
++                float x = (mask & TrackMask.X) != 0
++                    ? StoryboardTimelineEvaluator.EvaluateFloat(timeline, elem.GetTrackIndex(TrackMask.X), elem.ConstX, time)
++                    : elem.ConstX;
++
++                float y = (mask & TrackMask.Y) != 0
++                    ? StoryboardTimelineEvaluator.EvaluateFloat(timeline, elem.GetTrackIndex(TrackMask.Y), elem.ConstY, time)
++                    : elem.ConstY;
++
++                if (float.IsNaN(x) || float.IsNaN(y))
++                    return null;
++
++                // 3. Texture and display size.
++                ref readonly ResolvedTextureEntry texEntry = ref textures[elem.TextureDescriptorIndex];
++                ResolvedTexture resolvedTex;
++
++                if ((elem.Flags & ElementFlags.IsAnimation) == 0)
++                    resolvedTex = texEntry.Single;
++                else
++                {
++                    ResolvedTexture[]? frames = texEntry.Frames;
++                    if (frames == null || frames.Length == 0)
++                        return null;
++
++                    resolvedTex = frames[StoryboardTimelineEvaluator.ComputeAnimationFrameIndex(in elem, in texEntry.Animation, time)];
++                }
++
++                Texture? tex = resolvedTex.Texture;
++                float w = resolvedTex.DisplayWidth;
++                float h = resolvedTex.DisplayHeight;
++
++                if (tex == null || w == 0f || h == 0f)
++                    return null;
++
++                // 4. Flip, origin adjustment, rotation, and screen-space quad corners.
++                bool flipH = (mask & TrackMask.FlipH) != 0
++                    ? StoryboardTimelineEvaluator.EvaluateStep(timeline, elem.GetTrackIndex(TrackMask.FlipH), (elem.Flags & ElementFlags.ConstFlipH) != 0 ? 1 : 0, time) != 0
++                    : (elem.Flags & ElementFlags.ConstFlipH) != 0;
++
++                bool flipV = (mask & TrackMask.FlipV) != 0
++                    ? StoryboardTimelineEvaluator.EvaluateStep(timeline, elem.GetTrackIndex(TrackMask.FlipV), (elem.Flags & ElementFlags.ConstFlipV) != 0 ? 1 : 0, time) != 0
++                    : (elem.Flags & ElementFlags.ConstFlipV) != 0;
++
++                float drawScaleX = flipH ? -scaleX : scaleX;
++                float drawScaleY = flipV ? -scaleY : scaleY;
++
++                // Match DrawInfo.ApplyTransform epsilon clamp for tiny non-zero scales.
++                if (MathF.Abs(drawScaleX) < Precision.FLOAT_EPSILON)
++                    drawScaleX = (drawScaleX < 0f ? -1f : 1f) * Precision.FLOAT_EPSILON;
++                if (MathF.Abs(drawScaleY) < Precision.FLOAT_EPSILON)
++                    drawScaleY = (drawScaleY < 0f ? -1f : 1f) * Precision.FLOAT_EPSILON;
++
++                float ox = (elem.BaseOrigin & Anchor.x1) != 0 ? 0.5f : (elem.BaseOrigin & Anchor.x2) != 0 ? 1f : 0f;
++                float oy = (elem.BaseOrigin & Anchor.y1) != 0 ? 0.5f : (elem.BaseOrigin & Anchor.y2) != 0 ? 1f : 0f;
++
++                if ((flipH ^ (vectorScale.X < 0f)) && (elem.BaseOrigin & (Anchor.x0 | Anchor.x2)) != 0)
++                    ox = 1f - ox;
++                if ((flipV ^ (vectorScale.Y < 0f)) && (elem.BaseOrigin & (Anchor.y0 | Anchor.y2)) != 0)
++                    oy = 1f - oy;
++
++                float rotation = (mask & TrackMask.Rotation) != 0
++                    ? StoryboardTimelineEvaluator.EvaluateFloat(timeline, elem.GetTrackIndex(TrackMask.Rotation), elem.ConstRotation, time)
++                    : elem.ConstRotation;
++
++                Vector2 tl, tr, br, bl;
++
++                if (rotation == 0f && axisAligned)
++                {
++                    float axX = m.M11 * drawScaleX * w;
++                    float ayY = m.M22 * drawScaleY * h;
++                    float x0 = m.M31 + m.M11 * x - axX * ox;
++                    float y0 = m.M32 + m.M22 * y - ayY * oy;
++                    float x1 = x0 + axX;
++                    float y1 = y0 + ayY;
++
++                    if (useMaskBounds)
++                    {
++                        float minX = x0 < x1 ? x0 : x1;
++                        float maxX = x0 < x1 ? x1 : x0;
++                        float minY = y0 < y1 ? y0 : y1;
++                        float maxY = y0 < y1 ? y1 : y0;
++
++                        if (maxX < maskLeft || minX > maskRight || maxY < maskTop || minY > maskBottom)
++                            return null;
++                    }
++
++                    tl = new Vector2(x0, y0);
++                    tr = new Vector2(x1, y0);
++                    br = new Vector2(x1, y1);
++                    bl = new Vector2(x0, y1);
++                }
++                else
++                {
++                    float r0x = m.M11;
++                    float r0y = m.M12;
++                    float r1x = m.M21;
++                    float r1y = m.M22;
++                    float tx = m.M31 + r0x * x + r1x * y;
++                    float ty = m.M32 + r0y * x + r1y * y;
++
++                    if (rotation != 0f)
++                    {
++                        (float sin, float cos) = MathF.SinCos(float.DegreesToRadians(rotation));
++                        float nr0x = r0x * cos + r1x * sin;
++                        float nr0y = r0y * cos + r1y * sin;
++                        float nr1x = r1x * cos - r0x * sin;
++                        float nr1y = r1y * cos - r0y * sin;
++                        r0x = nr0x;
++                        r0y = nr0y;
++                        r1x = nr1x;
++                        r1y = nr1y;
++                    }
++
++                    float axX = r0x * drawScaleX * w;
++                    float axY = r0y * drawScaleX * w;
++                    float ayX = r1x * drawScaleY * h;
++                    float ayY = r1y * drawScaleY * h;
++
++                    float tlX = tx - axX * ox - ayX * oy;
++                    float tlY = ty - axY * ox - ayY * oy;
++
++                    tl = new Vector2(tlX, tlY);
++                    tr = new Vector2(tlX + axX, tlY + axY);
++                    bl = new Vector2(tlX + ayX, tlY + ayY);
++                    br = new Vector2(tlX + axX + ayX, tlY + axY + ayY);
++
++                    if (useMaskBounds)
++                    {
++                        float minX = MathF.Min(MathF.Min(tl.X, tr.X), MathF.Min(bl.X, br.X));
++                        float maxX = MathF.Max(MathF.Max(tl.X, tr.X), MathF.Max(bl.X, br.X));
++                        float minY = MathF.Min(MathF.Min(tl.Y, tr.Y), MathF.Min(bl.Y, br.Y));
++                        float maxY = MathF.Max(MathF.Max(tl.Y, tr.Y), MathF.Max(bl.Y, br.Y));
++
++                        if (maxX < maskLeft || minX > maskRight || maxY < maskTop || minY > maskBottom)
++                            return null;
++                    }
++                }
++
++                // 5. Colour. The palette holds the constant colours already tinted by the parent.
++                Color4 colour = (mask & TrackMask.Colour) != 0
++                    ? StoryboardTimelineEvaluator.EvaluateColour(
++                        timeline, elem.GetTrackIndex(TrackMask.Colour), palette[elem.ConstColourIndex], parentSrgb, parentLinearRgb, parentIsWhite, time)
++                    : palette[elem.ConstColourIndex];
++
++                colour.A *= parentAlpha * alpha;
++
++                quad = new TexturedQuad2D(tl, tr, br, bl, colour);
++                return tex;
++            }
++
++            [MethodImpl(MethodImplOptions.AggressiveInlining)]
++            private int evaluateBlendingIndex(in CompiledElement elem, double time)
++                => (elem.AnimatedTracks & TrackMask.Blending) != 0
++                    ? StoryboardTimelineEvaluator.EvaluateStep(timeline, elem.GetTrackIndex(TrackMask.Blending), elem.ConstBlendingIndex, time)
++                    : elem.ConstBlendingIndex;
++        }
++
++        private sealed class CompiledStoryboardDrawNode : DrawNode
++        {
++            private new CompiledStoryboardSpriteBatch Source => (CompiledStoryboardSpriteBatch)base.Source;
++
++            private CompiledStoryboardDrawState drawState = null!;
++            private IShader textureShader = null!;
++            private ResolvedTextureEntry[] textureTable = null!;
++            private double currentTime;
++            private Vector2 parentSize;
++            private RectangleF maskingBounds;
++            private bool hasMaskingBounds;
++
++            public CompiledStoryboardDrawNode(CompiledStoryboardSpriteBatch source)
++                : base(source)
++            {
++            }
++
++            public override void ApplyState()
++            {
++                base.ApplyState();
++
++                drawState = Source.drawState;
++                textureShader = Source.textureShader;
++                textureTable = Source.resolvedTextures;
++                currentTime = Source.Time.Current;
++                parentSize = Source.DrawSize;
++                maskingBounds = Source.currentMaskingBounds;
++                hasMaskingBounds = Source.hasMaskingBounds;
++            }
++
++            protected override void Draw(IRenderer renderer)
++            {
++                base.Draw(renderer);
++
++                DrawInfo drawInfo = DrawInfo;
++                DrawColourInfo drawColourInfo = DrawColourInfo;
++
++                drawState.Draw(
++                    renderer,
++                    textureShader,
++                    currentTime,
++                    in drawInfo,
++                    parentSize,
++                    in drawColourInfo.Colour,
++                    in drawColourInfo.Blending,
++                    in maskingBounds,
++                    hasMaskingBounds,
++                    textureTable);
++            }
++        }
++    }
++}
+diff --git a/osu.Game/Storyboards/Drawables/DrawableStoryboard.cs b/osu.Game/Storyboards/Drawables/DrawableStoryboard.cs
+index b40f586fa7..3e5449a4ff 100644
+--- a/osu.Game/Storyboards/Drawables/DrawableStoryboard.cs
++++ b/osu.Game/Storyboards/Drawables/DrawableStoryboard.cs
+@@ -42,6 +42,11 @@ public partial class DrawableStoryboard : Container<DrawableStoryboardLayer>
+ 
+         public override bool RemoveCompletedTransforms => false;
+ 
++        /// <summary>
++        /// Whether eligible storyboard sprites and animations should be compiled and rendered in batches instead of individual drawables.
++        /// </summary>
++        protected virtual bool UseCompiledRendering => true;
++
+         private double? lastEventEndTime;
+ 
+         [Cached(typeof(IReadOnlyList<Mod>))]
+@@ -102,7 +107,9 @@ private void load(IGameplayClock? clock, CancellationToken? cancellationToken, G
+             {
+                 cancellationToken?.ThrowIfCancellationRequested();
+ 
+-                Add(layer.CreateDrawable());
++                var drawableLayer = layer.CreateDrawable();
++                drawableLayer.UseCompiledRendering = UseCompiledRendering;
++                Add(drawableLayer);
+             }
+ 
+             lastEventEndTime = Storyboard.LatestEventTime;
+diff --git a/osu.Game/Storyboards/Drawables/DrawableStoryboardLayer.cs b/osu.Game/Storyboards/Drawables/DrawableStoryboardLayer.cs
+index 40842fe7ed..2d6bf941b4 100644
+--- a/osu.Game/Storyboards/Drawables/DrawableStoryboardLayer.cs
++++ b/osu.Game/Storyboards/Drawables/DrawableStoryboardLayer.cs
+@@ -15,6 +15,12 @@ public partial class DrawableStoryboardLayer : CompositeDrawable
+         public StoryboardLayer Layer { get; }
+         public bool Enabled;
+ 
++        internal bool UseCompiledRendering
++        {
++            get => ElementContainer.UseCompiledRendering;
++            set => ElementContainer.UseCompiledRendering = value;
++        }
++
+         public override bool IsPresent => Enabled && base.IsPresent;
+ 
+         protected LayerElementContainer ElementContainer { get; }
+@@ -35,6 +41,8 @@ public partial class LayerElementContainer : LifetimeManagementContainer
+         {
+             private readonly StoryboardLayer storyboardLayer;
+ 
++            internal bool UseCompiledRendering;
++
+             public IEnumerable<Drawable> Elements => InternalChildren;
+ 
+             public LayerElementContainer(StoryboardLayer layer)
+@@ -50,13 +58,34 @@ public LayerElementContainer(StoryboardLayer layer)
+             [BackgroundDependencyLoader]
+             private void load(CancellationToken? cancellationToken)
+             {
++                List<StoryboardSprite>? currentRun = null;
++
+                 foreach (var element in storyboardLayer.Elements)
+                 {
+                     cancellationToken?.ThrowIfCancellationRequested();
+ 
+-                    if (element.IsDrawable)
++                    if (!element.IsDrawable)
++                        continue;
++
++                    if (UseCompiledRendering && StoryboardTimeline.CanCompile(element))
++                    {
++                        currentRun ??= new List<StoryboardSprite>();
++                        currentRun.Add((StoryboardSprite)element);
++                    }
++                    else
++                    {
++                        if (currentRun != null)
++                        {
++                            AddInternal(new CompiledStoryboardSpriteBatch(currentRun));
++                            currentRun = null;
++                        }
++
+                         AddInternal(element.CreateDrawable());
++                    }
+                 }
++
++                if (currentRun != null)
++                    AddInternal(new CompiledStoryboardSpriteBatch(currentRun));
+             }
+         }
+     }
+diff --git a/osu.Game/Storyboards/Drawables/StoryboardTimeline.cs b/osu.Game/Storyboards/Drawables/StoryboardTimeline.cs
+new file mode 100644
+index 0000000000..1fb5a42a4b
+--- /dev/null
++++ b/osu.Game/Storyboards/Drawables/StoryboardTimeline.cs
+@@ -0,0 +1,1090 @@
++// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
++// See the LICENCE file in the repository root for full licence text.
++
++using System;
++using System.Collections.Generic;
++using System.Threading;
++using osu.Framework.Extensions.Color4Extensions;
++using osu.Framework.Graphics;
++using osu.Framework.Utils;
++using osu.Game.Storyboards.Commands;
++using osuTK;
++using osuTK.Graphics;
++
++namespace osu.Game.Storyboards.Drawables
++{
++    /// <summary>
++    /// Immutable compiled timeline for a contiguous painter-order run of <see cref="StoryboardSprite"/> and <see cref="StoryboardAnimation"/> elements.
++    /// </summary>
++    internal sealed class StoryboardTimeline
++    {
++        public const float VISIBILITY_CUTOFF = 0.0001f;
++
++        public readonly CompiledElement[] Elements;
++        public readonly TrackHeader[] Tracks;
++        public readonly FloatSegment[] FloatSegments;
++        public readonly Vector2Segment[] Vector2Segments;
++        public readonly ColourSegment[] ColourSegments;
++        public readonly StepSegment[] StepSegments;
++        public readonly LoopSpan[] LoopSpans;
++        public readonly TextureDescriptor[] Textures;
++        public readonly Color4[] ConstantSrgbColours;
++        public readonly Color4[] ConstantLinearColours;
++        public readonly BlendingParameters[] BlendingPalette;
++        public readonly LifetimeEvent[] LifetimeEvents;
++        public readonly int PeakActiveCount;
++
++        private StoryboardTimeline(
++            CompiledElement[] elements,
++            TrackHeader[] tracks,
++            FloatSegment[] floatSegments,
++            Vector2Segment[] vector2Segments,
++            ColourSegment[] colourSegments,
++            StepSegment[] stepSegments,
++            LoopSpan[] loopSpans,
++            TextureDescriptor[] textures,
++            Color4[] constantSrgbColours,
++            Color4[] constantLinearColours,
++            BlendingParameters[] blendingPalette,
++            LifetimeEvent[] lifetimeEvents,
++            int peakActiveCount)
++        {
++            Elements = elements;
++            Tracks = tracks;
++            FloatSegments = floatSegments;
++            Vector2Segments = vector2Segments;
++            ColourSegments = colourSegments;
++            StepSegments = stepSegments;
++            LoopSpans = loopSpans;
++            Textures = textures;
++            ConstantSrgbColours = constantSrgbColours;
++            ConstantLinearColours = constantLinearColours;
++            BlendingPalette = blendingPalette;
++            LifetimeEvents = lifetimeEvents;
++            PeakActiveCount = peakActiveCount;
++        }
++
++        [Flags]
++        internal enum ElementFlags : ushort
++        {
++            None = 0,
++            IsAnimation = 1 << 0,
++            LoopForever = 1 << 1,
++            ConstFlipH = 1 << 2,
++            ConstFlipV = 1 << 3,
++        }
++
++        [Flags]
++        internal enum TrackMask : ushort
++        {
++            None = 0,
++            Alpha = 1 << 0,
++            X = 1 << 1,
++            Y = 1 << 2,
++            Scale = 1 << 3,
++            VectorScale = 1 << 4,
++            Rotation = 1 << 5,
++            Colour = 1 << 6,
++            Blending = 1 << 7,
++            FlipH = 1 << 8,
++            FlipV = 1 << 9,
++        }
++
++        internal readonly struct CompiledElement
++        {
++            public readonly double RenderStartTime;
++            public readonly double RenderEndTime;
++            public readonly double EarliestTransformTime;
++            public readonly int TextureDescriptorIndex;
++            public readonly int FirstTrackIndex;
++            public readonly int ConstColourIndex;
++            public readonly int ConstBlendingIndex;
++            public readonly float ConstX;
++            public readonly float ConstY;
++            public readonly float ConstScale;
++            public readonly float ConstRotation;
++            public readonly float ConstAlpha;
++            public readonly Vector2 ConstVectorScale;
++            public readonly Anchor BaseOrigin;
++            public readonly TrackMask AnimatedTracks;
++            public readonly ElementFlags Flags;
++
++            public CompiledElement(
++                double renderStartTime,
++                double renderEndTime,
++                double earliestTransformTime,
++                int textureDescriptorIndex,
++                int firstTrackIndex,
++                int constColourIndex,
++                int constBlendingIndex,
++                float constX,
++                float constY,
++                float constScale,
++                float constRotation,
++                float constAlpha,
++                Vector2 constVectorScale,
++                Anchor baseOrigin,
++                TrackMask animatedTracks,
++                ElementFlags flags)
++            {
++                RenderStartTime = renderStartTime;
++                RenderEndTime = renderEndTime;
++                EarliestTransformTime = earliestTransformTime;
++                TextureDescriptorIndex = textureDescriptorIndex;
++                FirstTrackIndex = firstTrackIndex;
++                ConstColourIndex = constColourIndex;
++                ConstBlendingIndex = constBlendingIndex;
++                ConstX = constX;
++                ConstY = constY;
++                ConstScale = constScale;
++                ConstRotation = constRotation;
++                ConstAlpha = constAlpha;
++                ConstVectorScale = constVectorScale;
++                BaseOrigin = baseOrigin;
++                AnimatedTracks = animatedTracks;
++                Flags = flags;
++            }
++
++            public int GetTrackIndex(TrackMask trackBit)
++            {
++                uint maskBelow = (uint)AnimatedTracks & ((uint)trackBit - 1u);
++                return FirstTrackIndex + System.Numerics.BitOperations.PopCount(maskBelow);
++            }
++        }
++
++        internal readonly struct TrackHeader
++        {
++            public readonly int PlainStart;
++            public readonly int PlainCount;
++            public readonly int LoopStart;
++            public readonly int LoopCount;
++
++            public TrackHeader(int plainStart, int plainCount, int loopStart, int loopCount)
++            {
++                PlainStart = plainStart;
++                PlainCount = plainCount;
++                LoopStart = loopStart;
++                LoopCount = loopCount;
++            }
++        }
++
++        /// <summary>
++        /// A segment of a track, ordered by <see cref="StartTime"/> and then by <see cref="Order"/> like the transforms it replaces.
++        /// </summary>
++        internal interface ISegment
++        {
++            double StartTime { get; }
++
++            /// <summary>
++            /// The position of the source command in transform application order. Higher values win ties at equal start times.
++            /// </summary>
++            int Order { get; }
++        }
++
++        internal readonly struct FloatSegment : ISegment
++        {
++            public double StartTime { get; }
++            public double EndTime { get; }
++            public double InvDuration { get; }
++            public float StartValue { get; }
++            public float EndValue { get; }
++            public Easing Easing { get; }
++            public int Order { get; }
++
++            public FloatSegment(StoryboardCommand<float> command, int order)
++            {
++                StartTime = command.StartTime;
++                EndTime = command.EndTime;
++                InvDuration = EndTime > StartTime ? 1.0 / (EndTime - StartTime) : 0.0;
++                StartValue = command.StartValue;
++                EndValue = command.EndValue;
++                Easing = command.Easing;
++                Order = order;
++            }
++        }
++
++        internal readonly struct Vector2Segment : ISegment
++        {
++            public double StartTime { get; }
++            public double EndTime { get; }
++            public Vector2 StartValue { get; }
++            public Vector2 EndValue { get; }
++            public Easing Easing { get; }
++            public int Order { get; }
++
++            public Vector2Segment(StoryboardCommand<Vector2> command, int order)
++            {
++                StartTime = command.StartTime;
++                EndTime = command.EndTime;
++                StartValue = command.StartValue;
++                EndValue = command.EndValue;
++                Easing = command.Easing;
++                Order = order;
++            }
++        }
++
++        internal readonly struct ColourSegment : ISegment
++        {
++            public double StartTime { get; }
++            public double EndTime { get; }
++            public double InvDuration { get; }
++            public Color4 StartSrgb { get; }
++            public Color4 EndSrgb { get; }
++            public Color4 StartLinear { get; }
++            public Color4 EndLinear { get; }
++            public Easing Easing { get; }
++            public int Order { get; }
++
++            public ColourSegment(StoryboardCommand<Color4> command, int order)
++            {
++                StartTime = command.StartTime;
++                EndTime = command.EndTime;
++                InvDuration = EndTime > StartTime ? 1.0 / (EndTime - StartTime) : 0.0;
++                StartSrgb = command.StartValue;
++                EndSrgb = command.EndValue;
++                StartLinear = StartSrgb.ToLinear();
++                EndLinear = EndSrgb.ToLinear();
++                Easing = command.Easing;
++                Order = order;
++            }
++        }
++
++        /// <summary>
++        /// An instantaneous parameter change which holds <see cref="Value"/> from <see cref="StartTime"/> until the next step.
++        /// </summary>
++        internal readonly struct StepSegment : ISegment
++        {
++            public double StartTime { get; }
++            public int Value { get; }
++            public int Order { get; }
++
++            public StepSegment(double startTime, int value, int order)
++            {
++                StartTime = startTime;
++                Value = value;
++                Order = order;
++            }
++        }
++
++        internal readonly struct LoopSpan
++        {
++            public readonly double FirstSegmentStartTime;
++            public readonly double Period;
++            public readonly double InvPeriod;
++            public readonly int TotalIterations;
++            public readonly int FirstSegmentIndex;
++            public readonly int SegmentCount;
++
++            public LoopSpan(double firstSegmentStartTime, double period, int totalIterations, int firstSegmentIndex, int segmentCount)
++            {
++                FirstSegmentStartTime = firstSegmentStartTime;
++                Period = period;
++                InvPeriod = period > 0 ? 1.0 / period : 0.0;
++                TotalIterations = totalIterations;
++                FirstSegmentIndex = firstSegmentIndex;
++                SegmentCount = segmentCount;
++            }
++        }
++
++        internal readonly struct TextureDescriptor
++        {
++            public readonly string Path;
++            public readonly int FrameCount;
++            public readonly double FrameDelay;
++            public readonly double[]? FrameEnds;
++
++            public bool IsAnimation => FrameCount > 0;
++
++            public TextureDescriptor(string path, int frameCount, double frameDelay)
++            {
++                Path = path;
++                FrameCount = frameCount;
++                FrameDelay = frameDelay;
++
++                // Animation<T>.AddFrame accumulates durations. Multiplying a fractional delay by
++                // the frame index can put an exact frame boundary on the wrong side of a seek.
++                if (frameCount > 1 && frameDelay != Math.Truncate(frameDelay))
++                {
++                    FrameEnds = new double[frameCount];
++                    double end = 0;
++                    for (int i = 0; i < frameCount; i++)
++                        FrameEnds[i] = end += frameDelay;
++                }
++            }
++
++            public TextureDescriptor WithFrameCount(int count)
++                => count == FrameCount ? this : new TextureDescriptor(Path, count, FrameDelay);
++        }
++
++        internal readonly struct LifetimeEvent : IComparable<LifetimeEvent>
++        {
++            public readonly double Time;
++            public readonly int ElementIndex;
++            public readonly bool IsExit;
++
++            public LifetimeEvent(double time, int elementIndex, bool isExit)
++            {
++                Time = time;
++                ElementIndex = elementIndex;
++                IsExit = isExit;
++            }
++
++            public int CompareTo(LifetimeEvent other)
++            {
++                int cmp = Time.CompareTo(other.Time);
++                if (cmp != 0)
++                    return cmp;
++
++                // Lifetimes are half-open. Release expired slots before counting new sprites at the same time.
++                cmp = other.IsExit.CompareTo(IsExit);
++                if (cmp != 0)
++                    return cmp;
++
++                return ElementIndex.CompareTo(other.ElementIndex);
++            }
++        }
++
++        /// <summary>
++        /// Checks whether <paramref name="element"/> can be compiled into a <see cref="StoryboardTimeline"/> with exact semantic parity.
++        /// Elements with triggers, custom subclasses, videos, samples, or ambiguous overlapping loops fall back to standard drawables.
++        /// </summary>
++        public static bool CanCompile(IStoryboardElement element)
++        {
++            if (!element.IsDrawable)
++                return false;
++
++            Type type = element.GetType();
++            if (type != typeof(StoryboardSprite) && type != typeof(StoryboardAnimation))
++                return false;
++
++            var sprite = (StoryboardSprite)element;
++            if (sprite.TriggerGroups.Count > 0 || !Validation.IsFinite(sprite.InitialPosition))
++                return false;
++
++            if (sprite is StoryboardAnimation animation &&
++                (animation.FrameCount <= 0 || animation.FrameDelay <= 0 || !double.IsFinite(animation.FrameDelay * animation.FrameCount)))
++                return false;
++
++            foreach (var group in sprite.LoopingGroups)
++            {
++                if (group.TotalIterations <= 0 || (group.HasCommands && !double.IsFinite(group.StartTime + group.Duration * group.TotalIterations)))
++                    return false;
++            }
++
++            var commands = sprite.Commands;
++            var loops = sprite.LoopingGroups;
++
++            return canCompileProperty(commands.X, loops, static g => g.X, float.IsFinite)
++                   && canCompileProperty(commands.Y, loops, static g => g.Y, float.IsFinite)
++                   && canCompileProperty(commands.Scale, loops, static g => g.Scale, float.IsFinite)
++                   && canCompileProperty(commands.VectorScale, loops, static g => g.VectorScale, Validation.IsFinite)
++                   && canCompileProperty(commands.Rotation, loops, static g => g.Rotation, float.IsFinite)
++                   && canCompileProperty(commands.Colour, loops, static g => g.Colour, isFiniteColour)
++                   && canCompileProperty(commands.Alpha, loops, static g => g.Alpha, float.IsFinite)
++                   && canCompileProperty(commands.BlendingParameters, loops, static g => g.BlendingParameters, isStep: true)
++                   && canCompileProperty(commands.FlipH, loops, static g => g.FlipH, isStep: true)
++                   && canCompileProperty(commands.FlipV, loops, static g => g.FlipV, isStep: true);
++        }
++
++        /// <summary>
++        /// Wraps alpha values above 1 like <see cref="DrawableStoryboardSprite"/>, which reproduces the flicker effect of osu!stable.
++        /// </summary>
++        internal static float EffectiveAlpha(float alpha) => alpha > 1f ? alpha % 1f : alpha;
++
++        /// <summary>
++        /// Whether the commands of <paramref name="group"/> are scheduled as looping transforms rather than played once.
++        /// </summary>
++        private static bool isRepeating(StoryboardLoopingGroup group) => group.Duration > 0 && group.TotalIterations > 1;
++
++        private static bool isFiniteColour(Color4 colour)
++            => float.IsFinite(colour.R) && float.IsFinite(colour.G) && float.IsFinite(colour.B) && float.IsFinite(colour.A);
++
++        private static bool validCommands<T>(IReadOnlyList<StoryboardCommand<T>> commands, Func<T, bool>? validValue, bool rejectOverlap)
++        {
++            double previousEnd = double.NegativeInfinity;
++
++            for (int i = 0; i < commands.Count; i++)
++            {
++                var command = commands[i];
++                if (!double.IsFinite(command.StartTime) || !double.IsFinite(command.EndTime) || !double.IsFinite(command.Duration))
++                    return false;
++
++                if (validValue != null && (!validValue(command.StartValue) || !validValue(command.EndValue)))
++                    return false;
++
++                if (rejectOverlap && command.StartTime < previousEnd)
++                    return false;
++
++                previousEnd = command.EndTime;
++            }
++
++            return true;
++        }
++
++        private static bool canCompileProperty<T>(
++            IReadOnlyList<StoryboardCommand<T>> plainCommands,
++            List<StoryboardLoopingGroup> loopingGroups,
++            Func<StoryboardCommandGroup, IReadOnlyList<StoryboardCommand<T>>> selector,
++            Func<T, bool>? validValue = null,
++            bool isStep = false)
++        {
++            // Overlapping parameter commands can abort a transform sequence at load time.
++            if (!validCommands(plainCommands, validValue, isStep))
++                return false;
++
++            if (loopingGroups.Count == 0)
++                return true;
++
++            // The compiler treats the commands of one-shot and zero-duration loops as plain commands.
++            // Drawables loaded after a one-shot loop's zero-duration transform instead defer it by one period, which is deliberately not reproduced.
++            List<StoryboardCommand<T>>? oneShotCommands = null;
++
++            foreach (var group in loopingGroups)
++            {
++                var commands = selector(group);
++                if (commands.Count == 0)
++                    continue;
++
++                // A later command can interrupt a looping transform before it schedules its next iteration.
++                bool repeats = isRepeating(group);
++                if (!validCommands(commands, validValue, isStep || repeats))
++                    return false;
++
++                if (!repeats)
++                {
++                    oneShotCommands ??= new List<StoryboardCommand<T>>();
++                    oneShotCommands.AddRange(commands);
++                }
++            }
++
++            if (oneShotCommands != null && isStep)
++            {
++                var combined = new List<StoryboardCommand<T>>(plainCommands);
++                combined.AddRange(oneShotCommands);
++
++                // Sort like the per-property command lists (by start, then end time) so the overlap check is deterministic.
++                combined.Sort();
++                if (!validCommands(combined, null, true))
++                    return false;
++            }
++
++            int activeLoopCount = 0;
++            double firstLoopStart = 0;
++            double firstLoopEnd = 0;
++
++            foreach (var group in loopingGroups)
++            {
++                if (!isRepeating(group))
++                    continue;
++
++                var commands = selector(group);
++                if (commands.Count == 0)
++                    continue;
++
++                double loopStart = commands[0].StartTime;
++                double loopEnd = group.StartTime + group.Duration * group.TotalIterations;
++
++                // The previous iteration's last transform wins ties with the next iteration's first transform.
++                double lastTransformStart = isStep ? commands[^1].EndTime : commands[^1].StartTime;
++                if (lastTransformStart >= loopStart + group.Duration)
++                    return false;
++
++                // Plain commands sort before loop commands at equal start times, but one-shot loop commands may sort after them.
++                if (interruptsLoop(plainCommands, loopStart, loopEnd, isStep, false)
++                    || (oneShotCommands != null && interruptsLoop(oneShotCommands, loopStart, loopEnd, isStep, true)))
++                    return false;
++
++                if (activeLoopCount == 0)
++                {
++                    firstLoopStart = loopStart;
++                    firstLoopEnd = loopEnd;
++                }
++                else if (activeLoopCount >= 2 || (loopStart < firstLoopEnd && firstLoopStart < loopEnd))
++                    return false;
++
++                activeLoopCount++;
++            }
++
++            return true;
++        }
++
++        /// <summary>
++        /// Whether any of <paramref name="commands"/> starts a transform while a looping transform may still be running,
++        /// which would stop the looping transform from scheduling its next iteration.
++        /// </summary>
++        private static bool interruptsLoop<T>(IReadOnlyList<StoryboardCommand<T>> commands, double loopStart, double loopEnd, bool isStep, bool appliedAfterLoopStart)
++        {
++            for (int i = 0; i < commands.Count; i++)
++            {
++                var command = commands[i];
++                bool startsInLoop = command.StartTime > loopStart || (appliedAfterLoopStart && command.StartTime == loopStart);
++                if (startsInLoop && command.StartTime < loopEnd)
++                    return true;
++
++                if (isStep && command.StartTime <= loopStart && command.EndTime > loopStart)
++                    return true;
++            }
++
++            return false;
++        }
++
++        public static StoryboardTimeline Compile(IReadOnlyList<StoryboardSprite> sprites, CancellationToken? cancellationToken = null)
++        {
++            var elements = new List<CompiledElement>(sprites.Count);
++            var tracks = new List<TrackHeader>(sprites.Count * 3);
++            var floatSegments = new List<FloatSegment>(sprites.Count * 4);
++            var vector2Segments = new List<Vector2Segment>();
++            var colourSegments = new List<ColourSegment>();
++            var stepSegments = new List<StepSegment>();
++            var loopSpans = new List<LoopSpan>();
++
++            var textures = new List<TextureDescriptor>();
++            var textureLookup = new Dictionary<(string Path, int FrameCount, double FrameDelay), int>();
++
++            var constantSrgbColours = new List<Color4> { Color4.White };
++            var constantLinearColours = new List<Color4> { Color4.White };
++            var colourLookup = new Dictionary<Color4, int> { [Color4.White] = 0 };
++
++            var blendingPalette = new List<BlendingParameters> { BlendingParameters.Inherit, BlendingParameters.Additive };
++            var blendingLookup = new Dictionary<BlendingParameters, int>
++            {
++                [BlendingParameters.Inherit] = 0,
++                [BlendingParameters.Additive] = 1,
++            };
++
++            var lifetimeEvents = new List<LifetimeEvent>(sprites.Count * 2);
++
++            // Reusable scratch buffers to avoid per-sprite allocations during compilation.
++            var floatCmdBuf = new List<TaggedCommand<float>>(16);
++            var vec2CmdBuf = new List<TaggedCommand<Vector2>>(8);
++            var colourCmdBuf = new List<TaggedCommand<Color4>>(8);
++            var blendCmdBuf = new List<TaggedCommand<BlendingParameters>>(8);
++            var boolCmdBuf = new List<TaggedCommand<bool>>(8);
++            var stepScratch = new List<StepSegment>(16);
++
++            Func<BlendingParameters, int> blendMapper = blending => getOrAddBlending(blending, blendingPalette, blendingLookup);
++
++            for (int s = 0; s < sprites.Count; s++)
++            {
++                if ((s & 255) == 0)
++                    cancellationToken?.ThrowIfCancellationRequested();
++
++                var sprite = sprites[s];
++                double renderStart = sprite.StartTime;
++                double renderEnd = sprite.EndTimeForDisplay;
++
++                if (!double.IsFinite(renderStart) || !double.IsFinite(renderEnd) || renderStart >= renderEnd)
++                    continue;
++
++                int savedFloatSegs = floatSegments.Count;
++                int savedVec2Segs = vector2Segments.Count;
++                int savedLoops = loopSpans.Count;
++
++                int firstTrackIndex = tracks.Count;
++                TrackMask animatedMask = TrackMask.None;
++
++                // Track order matches TrackMask bit order so PopCount indexing is O(1):
++                // Alpha, X, Y, Scale, VectorScale, Rotation, Colour, Blending, FlipH, FlipV
++
++                // A track without loops keeps the end value of its last-starting segment after that segment ends,
++                // so sprites which end up hidden can be retired early.
++
++                // 1. Alpha
++                float constAlpha = compileProperty(
++                    sprite.Commands.Alpha, sprite.LoopingGroups, static g => g.Alpha, 1f, floatSegment,
++                    floatCmdBuf, floatSegments, loopSpans, out TrackHeader alphaTrack, out bool alphaAnimated);
++
++                if (!alphaAnimated)
++                {
++                    if (EffectiveAlpha(constAlpha) <= VISIBILITY_CUTOFF)
++                        continue;
++                }
++                else if (alphaTrack.LoopCount == 0)
++                {
++                    FloatSegment last = floatSegments[alphaTrack.PlainStart + alphaTrack.PlainCount - 1];
++                    if (EffectiveAlpha(last.EndValue) <= VISIBILITY_CUTOFF)
++                        renderEnd = Math.Min(renderEnd, last.EndTime);
++
++                    if (renderStart >= renderEnd)
++                    {
++                        rollbackCompiledSegments(savedFloatSegs, savedVec2Segs, savedLoops, floatSegments, vector2Segments, loopSpans);
++                        continue;
++                    }
++                }
++
++                // 2. X
++                float constX = compileProperty(
++                    sprite.Commands.X, sprite.LoopingGroups, static g => g.X, sprite.InitialPosition.X, floatSegment,
++                    floatCmdBuf, floatSegments, loopSpans, out TrackHeader xTrack, out bool xAnimated);
++
++                // 3. Y
++                float constY = compileProperty(
++                    sprite.Commands.Y, sprite.LoopingGroups, static g => g.Y, sprite.InitialPosition.Y, floatSegment,
++                    floatCmdBuf, floatSegments, loopSpans, out TrackHeader yTrack, out bool yAnimated);
++
++                // 4. Scale
++                float constScale = compileProperty(
++                    sprite.Commands.Scale, sprite.LoopingGroups, static g => g.Scale, 1f, floatSegment,
++                    floatCmdBuf, floatSegments, loopSpans, out TrackHeader scaleTrack, out bool scaleAnimated);
++
++                if (!scaleAnimated)
++                {
++                    if (constScale == 0f)
++                    {
++                        rollbackCompiledSegments(savedFloatSegs, savedVec2Segs, savedLoops, floatSegments, vector2Segments, loopSpans);
++                        continue;
++                    }
++                }
++                else if (scaleTrack.LoopCount == 0)
++                {
++                    FloatSegment last = floatSegments[scaleTrack.PlainStart + scaleTrack.PlainCount - 1];
++                    if (last.EndValue == 0f)
++                        renderEnd = Math.Min(renderEnd, last.EndTime);
++                }
++
++                // 5. VectorScale
++                Vector2 constVectorScale = compileProperty(
++                    sprite.Commands.VectorScale, sprite.LoopingGroups, static g => g.VectorScale, Vector2.One, vector2Segment,
++                    vec2CmdBuf, vector2Segments, loopSpans, out TrackHeader vectorScaleTrack, out bool vectorScaleAnimated);
++
++                if (!vectorScaleAnimated)
++                {
++                    if (constVectorScale.X == 0f || constVectorScale.Y == 0f)
++                    {
++                        rollbackCompiledSegments(savedFloatSegs, savedVec2Segs, savedLoops, floatSegments, vector2Segments, loopSpans);
++                        continue;
++                    }
++                }
++                else if (vectorScaleTrack.LoopCount == 0)
++                {
++                    Vector2Segment last = vector2Segments[vectorScaleTrack.PlainStart + vectorScaleTrack.PlainCount - 1];
++                    if (last.EndValue.X == 0f || last.EndValue.Y == 0f)
++                        renderEnd = Math.Min(renderEnd, last.EndTime);
++                }
++
++                if (renderStart >= renderEnd)
++                {
++                    rollbackCompiledSegments(savedFloatSegs, savedVec2Segs, savedLoops, floatSegments, vector2Segments, loopSpans);
++                    continue;
++                }
++
++                // 6. Rotation
++                float constRotation = compileProperty(
++                    sprite.Commands.Rotation, sprite.LoopingGroups, static g => g.Rotation, 0f, floatSegment,
++                    floatCmdBuf, floatSegments, loopSpans, out TrackHeader rotationTrack, out bool rotationAnimated);
++
++                // 7. Colour
++                Color4 constColour = compileProperty(
++                    sprite.Commands.Colour, sprite.LoopingGroups, static g => g.Colour, Color4.White, colourSegment,
++                    colourCmdBuf, colourSegments, loopSpans, out TrackHeader colourTrack, out bool colourAnimated);
++
++                int constColourIndex = getOrAddColour(constColour, constantSrgbColours, constantLinearColours, colourLookup);
++
++                // 8. Blending
++                int constBlendingIndex = compileStepProperty(
++                    sprite.Commands.BlendingParameters, sprite.LoopingGroups, static g => g.BlendingParameters,
++                    defaultValue: 0,
++                    valueMapper: blendMapper,
++                    blendCmdBuf, stepScratch, stepSegments, loopSpans,
++                    out TrackHeader blendingTrack, out bool blendingAnimated);
++
++                // 9. FlipH
++                int constFlipH = compileStepProperty(
++                    sprite.Commands.FlipH, sprite.LoopingGroups, static g => g.FlipH,
++                    defaultValue: 0,
++                    valueMapper: static b => b ? 1 : 0,
++                    boolCmdBuf, stepScratch, stepSegments, loopSpans,
++                    out TrackHeader flipHTrack, out bool flipHAnimated);
++
++                // 10. FlipV
++                int constFlipV = compileStepProperty(
++                    sprite.Commands.FlipV, sprite.LoopingGroups, static g => g.FlipV,
++                    defaultValue: 0,
++                    valueMapper: static b => b ? 1 : 0,
++                    boolCmdBuf, stepScratch, stepSegments, loopSpans,
++                    out TrackHeader flipVTrack, out bool flipVAnimated);
++
++                // Append animated TrackHeaders in exact TrackMask bit order.
++                if (alphaAnimated) { animatedMask |= TrackMask.Alpha; tracks.Add(alphaTrack); }
++                if (xAnimated) { animatedMask |= TrackMask.X; tracks.Add(xTrack); }
++                if (yAnimated) { animatedMask |= TrackMask.Y; tracks.Add(yTrack); }
++                if (scaleAnimated) { animatedMask |= TrackMask.Scale; tracks.Add(scaleTrack); }
++                if (vectorScaleAnimated) { animatedMask |= TrackMask.VectorScale; tracks.Add(vectorScaleTrack); }
++                if (rotationAnimated) { animatedMask |= TrackMask.Rotation; tracks.Add(rotationTrack); }
++                if (colourAnimated) { animatedMask |= TrackMask.Colour; tracks.Add(colourTrack); }
++                if (blendingAnimated) { animatedMask |= TrackMask.Blending; tracks.Add(blendingTrack); }
++                if (flipHAnimated) { animatedMask |= TrackMask.FlipH; tracks.Add(flipHTrack); }
++                if (flipVAnimated) { animatedMask |= TrackMask.FlipV; tracks.Add(flipVTrack); }
++
++                ElementFlags flags = ElementFlags.None;
++                if (constFlipH != 0) flags |= ElementFlags.ConstFlipH;
++                if (constFlipV != 0) flags |= ElementFlags.ConstFlipV;
++
++                double earliestTransformTime = 0;
++                int textureIndex;
++
++                if (sprite is StoryboardAnimation anim)
++                {
++                    flags |= ElementFlags.IsAnimation;
++                    if (anim.LoopType == AnimationLoopType.LoopForever)
++                        flags |= ElementFlags.LoopForever;
++
++                    earliestTransformTime = anim.EarliestTransformTime;
++                    textureIndex = getOrAddTexture(anim.Path, anim.FrameCount, anim.FrameDelay, textures, textureLookup);
++                }
++                else
++                {
++                    textureIndex = getOrAddTexture(sprite.Path, 0, 0, textures, textureLookup);
++                }
++
++                int elementIndex = elements.Count;
++                elements.Add(new CompiledElement(
++                    renderStart,
++                    renderEnd,
++                    earliestTransformTime,
++                    textureIndex,
++                    firstTrackIndex,
++                    constColourIndex,
++                    constBlendingIndex,
++                    constX,
++                    constY,
++                    constScale,
++                    constRotation,
++                    constAlpha,
++                    constVectorScale,
++                    sprite.Origin,
++                    animatedMask,
++                    flags));
++
++                lifetimeEvents.Add(new LifetimeEvent(renderStart, elementIndex, isExit: false));
++                lifetimeEvents.Add(new LifetimeEvent(renderEnd, elementIndex, isExit: true));
++            }
++
++            var eventsArray = lifetimeEvents.ToArray();
++            Array.Sort(eventsArray);
++
++            int curActive = 0;
++            int peakActive = 0;
++            foreach (var lifetimeEvent in eventsArray)
++            {
++                curActive += lifetimeEvent.IsExit ? -1 : 1;
++                peakActive = Math.Max(peakActive, curActive);
++            }
++
++            return new StoryboardTimeline(
++                elements.ToArray(),
++                tracks.ToArray(),
++                floatSegments.ToArray(),
++                vector2Segments.ToArray(),
++                colourSegments.ToArray(),
++                stepSegments.ToArray(),
++                loopSpans.ToArray(),
++                textures.ToArray(),
++                constantSrgbColours.ToArray(),
++                constantLinearColours.ToArray(),
++                blendingPalette.ToArray(),
++                eventsArray,
++                peakActive);
++        }
++
++        private readonly struct TaggedCommand<T>
++        {
++            public readonly StoryboardCommand<T> Command;
++            public readonly StoryboardLoopingGroup? LoopGroup;
++            public readonly int SourceIndex;
++
++            public TaggedCommand(StoryboardCommand<T> command, StoryboardLoopingGroup? loopGroup, int sourceIndex)
++            {
++                Command = command;
++                LoopGroup = loopGroup;
++                SourceIndex = sourceIndex;
++            }
++        }
++
++        private static void collectAndStableSort<T>(
++            IReadOnlyList<StoryboardCommand<T>> plainCommands,
++            List<StoryboardLoopingGroup> loopingGroups,
++            Func<StoryboardCommandGroup, IReadOnlyList<StoryboardCommand<T>>> selector,
++            List<TaggedCommand<T>> buffer)
++        {
++            buffer.Clear();
++
++            for (int i = 0; i < plainCommands.Count; i++)
++                buffer.Add(new TaggedCommand<T>(plainCommands[i], null, buffer.Count));
++
++            for (int g = 0; g < loopingGroups.Count; g++)
++            {
++                var group = loopingGroups[g];
++                var loopCmds = selector(group);
++                var loopGroup = isRepeating(group) ? group : null;
++
++                for (int i = 0; i < loopCmds.Count; i++)
++                    buffer.Add(new TaggedCommand<T>(loopCmds[i], loopGroup, buffer.Count));
++            }
++
++            if (buffer.Count > 1)
++            {
++                buffer.Sort(static (a, b) =>
++                {
++                    int cmp = a.Command.StartTime.CompareTo(b.Command.StartTime);
++                    return cmp != 0 ? cmp : a.SourceIndex.CompareTo(b.SourceIndex);
++                });
++            }
++        }
++
++        private static FloatSegment floatSegment(StoryboardCommand<float> command, int order) => new FloatSegment(command, order);
++
++        private static Vector2Segment vector2Segment(StoryboardCommand<Vector2> command, int order) => new Vector2Segment(command, order);
++
++        private static ColourSegment colourSegment(StoryboardCommand<Color4> command, int order) => new ColourSegment(command, order);
++
++        /// <summary>
++        /// Compiles an interpolated property into plain and looping segments.
++        /// </summary>
++        /// <returns>The value before the first command, or the constant value if the property never changes.</returns>
++        private static T compileProperty<T, TSegment>(
++            IReadOnlyList<StoryboardCommand<T>> plainCommands,
++            List<StoryboardLoopingGroup> loopingGroups,
++            Func<StoryboardCommandGroup, IReadOnlyList<StoryboardCommand<T>>> selector,
++            T defaultValue,
++            Func<StoryboardCommand<T>, int, TSegment> createSegment,
++            List<TaggedCommand<T>> cmdBuf,
++            List<TSegment> segmentOut,
++            List<LoopSpan> loopOut,
++            out TrackHeader track,
++            out bool isAnimated)
++            where T : IEquatable<T>
++            where TSegment : struct, ISegment
++        {
++            collectAndStableSort(plainCommands, loopingGroups, selector, cmdBuf);
++
++            track = default;
++            isAnimated = false;
++
++            if (cmdBuf.Count == 0)
++                return defaultValue;
++
++            // ApplyInitialValue uses the earliest command, which also holds the value when rewinding before it.
++            T initialValue = cmdBuf[0].Command.StartValue;
++
++            bool isConstant = true;
++
++            foreach (var tagged in cmdBuf)
++            {
++                if (!tagged.Command.StartValue.Equals(initialValue) || !tagged.Command.EndValue.Equals(initialValue))
++                {
++                    isConstant = false;
++                    break;
++                }
++            }
++
++            if (isConstant)
++                return initialValue;
++
++            int plainStart = segmentOut.Count;
++
++            for (int i = 0; i < cmdBuf.Count; i++)
++            {
++                if (cmdBuf[i].LoopGroup == null)
++                    segmentOut.Add(createSegment(cmdBuf[i].Command, i));
++            }
++
++            int plainCount = segmentOut.Count - plainStart;
++            int loopStart = loopOut.Count;
++
++            if (plainCount < cmdBuf.Count)
++            {
++                foreach (var group in loopingGroups)
++                {
++                    if (!isRepeating(group))
++                        continue;
++
++                    int firstSegment = segmentOut.Count;
++
++                    for (int i = 0; i < cmdBuf.Count; i++)
++                    {
++                        if (ReferenceEquals(cmdBuf[i].LoopGroup, group))
++                            segmentOut.Add(createSegment(cmdBuf[i].Command, i));
++                    }
++
++                    if (segmentOut.Count > firstSegment)
++                        loopOut.Add(new LoopSpan(segmentOut[firstSegment].StartTime, group.Duration, group.TotalIterations, firstSegment, segmentOut.Count - firstSegment));
++                }
++            }
++
++            track = new TrackHeader(plainStart, plainCount, loopStart, loopOut.Count - loopStart);
++            isAnimated = true;
++            return initialValue;
++        }
++
++        private static int compileStepProperty<T>(
++            IReadOnlyList<StoryboardCommand<T>> plainCommands,
++            List<StoryboardLoopingGroup> loopingGroups,
++            Func<StoryboardCommandGroup, IReadOnlyList<StoryboardCommand<T>>> selector,
++            int defaultValue,
++            Func<T, int> valueMapper,
++            List<TaggedCommand<T>> cmdBuf,
++            List<StepSegment> stepScratch,
++            List<StepSegment> segmentOut,
++            List<LoopSpan> loopOut,
++            out TrackHeader track,
++            out bool isAnimated)
++        {
++            collectAndStableSort(plainCommands, loopingGroups, selector, cmdBuf);
++
++            if (cmdBuf.Count == 0)
++            {
++                track = default;
++                isAnimated = false;
++                return defaultValue;
++            }
++
++            var firstCmd = cmdBuf[0].Command;
++            // Parameter commands only set initial value when StartTime == EndTime (permanent effect).
++            int initialValue = firstCmd.StartTime == firstCmd.EndTime ? valueMapper(firstCmd.StartValue) : defaultValue;
++
++            // Check if all commands hold the exact same value as initialValue.
++            bool allConstant = true;
++            for (int i = 0; i < cmdBuf.Count; i++)
++            {
++                var c = cmdBuf[i].Command;
++                if (valueMapper(c.StartValue) != initialValue || valueMapper(c.EndValue) != initialValue)
++                {
++                    allConstant = false;
++                    break;
++                }
++            }
++
++            if (allConstant)
++            {
++                track = default;
++                isAnimated = false;
++                return initialValue;
++            }
++
++            collectSteps(cmdBuf, null, valueMapper, stepScratch);
++
++            int plainStart = segmentOut.Count;
++            int plainCount = stepScratch.Count;
++            segmentOut.AddRange(stepScratch);
++
++            int loopStart = loopOut.Count;
++
++            foreach (var group in loopingGroups)
++            {
++                if (!isRepeating(group))
++                    continue;
++
++                collectSteps(cmdBuf, group, valueMapper, stepScratch);
++
++                if (stepScratch.Count == 0)
++                    continue;
++
++                loopOut.Add(new LoopSpan(stepScratch[0].StartTime, group.Duration, group.TotalIterations, segmentOut.Count, stepScratch.Count));
++                segmentOut.AddRange(stepScratch);
++            }
++
++            track = new TrackHeader(plainStart, plainCount, loopStart, loopOut.Count - loopStart);
++            isAnimated = true;
++            return initialValue;
++        }
++
++        /// <summary>
++        /// Fills <paramref name="steps"/> from the commands belonging to <paramref name="loopGroup"/>, or the plain commands if <c>null</c>.
++        /// </summary>
++        private static void collectSteps<T>(List<TaggedCommand<T>> commands, StoryboardLoopingGroup? loopGroup, Func<T, int> valueMapper, List<StepSegment> steps)
++        {
++            steps.Clear();
++
++            for (int i = 0; i < commands.Count; i++)
++            {
++                if (commands[i].LoopGroup != loopGroup)
++                    continue;
++
++                var command = commands[i].Command;
++                addPrunedStep(steps, command.StartTime, valueMapper(command.StartValue), i * 2);
++                addPrunedStep(steps, command.EndTime, valueMapper(command.EndValue), i * 2 + 1);
++            }
++        }
++
++        /// <summary>
++        /// Adds a step, dropping earlier-added steps which start later, as <see cref="osu.Framework.Graphics.Transforms.Transformable"/> does with transforms.
++        /// </summary>
++        private static void addPrunedStep(List<StepSegment> list, double time, int value, int order)
++        {
++            for (int i = list.Count - 1; i >= 0; i--)
++            {
++                if (list[i].StartTime > time)
++                    list.RemoveAt(i);
++                else
++                    break;
++            }
++
++            list.Add(new StepSegment(time, value, order));
++        }
++
++        private static void rollbackCompiledSegments(
++            int savedFloatSegs,
++            int savedVec2Segs,
++            int savedLoops,
++            List<FloatSegment> floatSegs,
++            List<Vector2Segment> vec2Segs,
++            List<LoopSpan> loops)
++        {
++            if (floatSegs.Count > savedFloatSegs)
++                floatSegs.RemoveRange(savedFloatSegs, floatSegs.Count - savedFloatSegs);
++            if (vec2Segs.Count > savedVec2Segs)
++                vec2Segs.RemoveRange(savedVec2Segs, vec2Segs.Count - savedVec2Segs);
++            if (loops.Count > savedLoops)
++                loops.RemoveRange(savedLoops, loops.Count - savedLoops);
++        }
++
++        private static int getOrAddTexture(
++            string path, int frameCount, double frameDelay,
++            List<TextureDescriptor> textures,
++            Dictionary<(string Path, int FrameCount, double FrameDelay), int> lookup)
++        {
++            var key = (path, frameCount, frameDelay);
++            if (!lookup.TryGetValue(key, out int index))
++            {
++                index = textures.Count;
++                textures.Add(new TextureDescriptor(path, frameCount, frameDelay));
++                lookup[key] = index;
++            }
++
++            return index;
++        }
++
++        private static int getOrAddColour(
++            Color4 srgb,
++            List<Color4> srgbList,
++            List<Color4> linearList,
++            Dictionary<Color4, int> lookup)
++        {
++            if (!lookup.TryGetValue(srgb, out int index))
++            {
++                index = srgbList.Count;
++                srgbList.Add(srgb);
++                linearList.Add(srgb.ToLinear());
++                lookup[srgb] = index;
++            }
++
++            return index;
++        }
++
++        private static int getOrAddBlending(
++            BlendingParameters blending,
++            List<BlendingParameters> palette,
++            Dictionary<BlendingParameters, int> lookup)
++        {
++            if (!lookup.TryGetValue(blending, out int index))
++            {
++                index = palette.Count;
++                palette.Add(blending);
++                lookup[blending] = index;
++            }
++
++            return index;
++        }
++    }
++}
+diff --git a/osu.Game/Storyboards/Drawables/StoryboardTimelineEvaluator.cs b/osu.Game/Storyboards/Drawables/StoryboardTimelineEvaluator.cs
+new file mode 100644
+index 0000000000..c23b7791e3
+--- /dev/null
++++ b/osu.Game/Storyboards/Drawables/StoryboardTimelineEvaluator.cs
+@@ -0,0 +1,384 @@
++// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
++// See the LICENCE file in the repository root for full licence text.
++
++using System;
++using System.Runtime.CompilerServices;
++using osu.Framework.Extensions.Color4Extensions;
++using osu.Framework.Graphics;
++using osu.Framework.Utils;
++using osuTK;
++using osuTK.Graphics;
++using static osu.Game.Storyboards.Drawables.StoryboardTimeline;
++
++namespace osu.Game.Storyboards.Drawables
++{
++    /// <summary>
++    /// Pure, allocation-free evaluator for <see cref="StoryboardTimeline"/> elements at arbitrary timestamps.
++    /// </summary>
++    internal static class StoryboardTimelineEvaluator
++    {
++        internal readonly struct EvaluatedState
++        {
++            public readonly float X;
++            public readonly float Y;
++            public readonly float Scale;
++            public readonly Vector2 VectorScale;
++            public readonly float Rotation;
++            public readonly float Alpha;
++            public readonly Color4 ColourSrgb;
++            public readonly BlendingParameters Blending;
++            public readonly bool FlipH;
++            public readonly bool FlipV;
++            public readonly int AnimationFrameIndex;
++            public readonly bool IsPresent;
++
++            public EvaluatedState(
++                float x, float y, float scale, Vector2 vectorScale, float rotation, float alpha,
++                Color4 colourSrgb, BlendingParameters blending, bool flipH, bool flipV,
++                int animationFrameIndex, bool isPresent)
++            {
++                X = x;
++                Y = y;
++                Scale = scale;
++                VectorScale = vectorScale;
++                Rotation = rotation;
++                Alpha = alpha;
++                ColourSrgb = colourSrgb;
++                Blending = blending;
++                FlipH = flipH;
++                FlipV = flipV;
++                AnimationFrameIndex = animationFrameIndex;
++                IsPresent = isPresent;
++            }
++        }
++
++        /// <summary>
++        /// Evaluates all properties of an element at <paramref name="time"/> (used for testing and parity verification).
++        /// </summary>
++        public static EvaluatedState EvaluateFull(StoryboardTimeline timeline, int elementIndex, double time, TextureDescriptor? animationOverride = null)
++        {
++            ref readonly CompiledElement elem = ref timeline.Elements[elementIndex];
++            TrackMask mask = elem.AnimatedTracks;
++
++            float alpha = EffectiveAlpha((mask & TrackMask.Alpha) != 0
++                ? EvaluateFloat(timeline, elem.GetTrackIndex(TrackMask.Alpha), elem.ConstAlpha, time)
++                : elem.ConstAlpha);
++
++            float x = (mask & TrackMask.X) != 0
++                ? EvaluateFloat(timeline, elem.GetTrackIndex(TrackMask.X), elem.ConstX, time)
++                : elem.ConstX;
++
++            float y = (mask & TrackMask.Y) != 0
++                ? EvaluateFloat(timeline, elem.GetTrackIndex(TrackMask.Y), elem.ConstY, time)
++                : elem.ConstY;
++
++            float scale = (mask & TrackMask.Scale) != 0
++                ? EvaluateScale(timeline, elem.GetTrackIndex(TrackMask.Scale), elem.ConstScale, time)
++                : elem.ConstScale;
++
++            Vector2 vectorScale = (mask & TrackMask.VectorScale) != 0
++                ? EvaluateVector2(timeline, elem.GetTrackIndex(TrackMask.VectorScale), elem.ConstVectorScale, time)
++                : elem.ConstVectorScale;
++
++            float rotation = (mask & TrackMask.Rotation) != 0
++                ? EvaluateFloat(timeline, elem.GetTrackIndex(TrackMask.Rotation), elem.ConstRotation, time)
++                : elem.ConstRotation;
++
++            Color4 colourSrgb = timeline.ConstantSrgbColours[elem.ConstColourIndex];
++            if ((mask & TrackMask.Colour) != 0)
++                colourSrgb = EvaluateColour(timeline, elem.GetTrackIndex(TrackMask.Colour), colourSrgb, Color4.White, Color4.White, true, time);
++
++            int blendingIndex = (mask & TrackMask.Blending) != 0
++                ? EvaluateStep(timeline, elem.GetTrackIndex(TrackMask.Blending), elem.ConstBlendingIndex, time)
++                : elem.ConstBlendingIndex;
++
++            bool flipH = (mask & TrackMask.FlipH) != 0
++                ? EvaluateStep(timeline, elem.GetTrackIndex(TrackMask.FlipH), (elem.Flags & ElementFlags.ConstFlipH) != 0 ? 1 : 0, time) != 0
++                : (elem.Flags & ElementFlags.ConstFlipH) != 0;
++
++            bool flipV = (mask & TrackMask.FlipV) != 0
++                ? EvaluateStep(timeline, elem.GetTrackIndex(TrackMask.FlipV), (elem.Flags & ElementFlags.ConstFlipV) != 0 ? 1 : 0, time) != 0
++                : (elem.Flags & ElementFlags.ConstFlipV) != 0;
++
++            int frameIndex = 0;
++            if ((elem.Flags & ElementFlags.IsAnimation) != 0)
++            {
++                var animation = animationOverride ?? timeline.Textures[elem.TextureDescriptorIndex];
++                frameIndex = ComputeAnimationFrameIndex(in elem, in animation, time);
++            }
++
++            bool isPresent = time >= elem.RenderStartTime
++                             && time < elem.RenderEndTime
++                             && alpha > VISIBILITY_CUTOFF
++                             && scale * vectorScale.X != 0f
++                             && scale * vectorScale.Y != 0f
++                             && !float.IsNaN(x)
++                             && !float.IsNaN(y);
++
++            return new EvaluatedState(
++                x, y, scale, vectorScale, rotation, alpha,
++                colourSrgb, timeline.BlendingPalette[blendingIndex],
++                flipH, flipV, frameIndex, isPresent);
++        }
++
++        [MethodImpl(MethodImplOptions.AggressiveInlining)]
++        public static int ComputeAnimationFrameIndex(in CompiledElement elem, in TextureDescriptor animation, double animationTime)
++        {
++            int frameCount = animation.FrameCount;
++            if (frameCount <= 1 || animation.FrameDelay <= 0)
++                return 0;
++
++            double[]? frameEnds = animation.FrameEnds;
++            double duration = frameEnds == null ? frameCount * animation.FrameDelay : frameEnds[^1];
++            double elapsed = animationTime - elem.EarliestTransformTime;
++
++            if ((elem.Flags & ElementFlags.LoopForever) != 0)
++                elapsed %= duration;
++
++            if (!(elapsed > 0))
++                return 0;
++
++            if (elapsed >= duration)
++                return frameCount - 1;
++
++            int index = Math.Min((int)(elapsed / animation.FrameDelay), frameCount - 1);
++            if (frameEnds != null)
++            {
++                // Correct rounding at fractional frame boundaries using the accumulated display times.
++                while (index > 0 && elapsed < frameEnds[index - 1])
++                    index--;
++                while (elapsed >= frameEnds[index])
++                    index++;
++            }
++
++            return index;
++        }
++
++        [MethodImpl(MethodImplOptions.AggressiveInlining)]
++        private static int computeLoopIteration(double time, in LoopSpan loop)
++        {
++            double delta = time - loop.FirstSegmentStartTime;
++            double approx = delta * loop.InvPeriod;
++            int maxIter = loop.TotalIterations - 1;
++            // The reciprocal can round up even just before the last iteration.
++            int iter = approx >= maxIter ? maxIter : (int)approx;
++            if (iter < maxIter && time >= loop.FirstSegmentStartTime + (iter + 1) * loop.Period)
++                iter++;
++            else if (iter > 0 && time < loop.FirstSegmentStartTime + iter * loop.Period)
++                iter--;
++
++            return iter;
++        }
++
++        [MethodImpl(MethodImplOptions.AggressiveInlining)]
++        public static float EvaluateFloat(StoryboardTimeline timeline, int trackIndex, float initialValue, double time)
++        {
++            FloatSegment[] segments = timeline.FloatSegments;
++            if (!tryFindActiveSegment(segments, timeline.LoopSpans, in timeline.Tracks[trackIndex], time, out int index, out double localTime))
++                return initialValue;
++
++            ref readonly FloatSegment s = ref segments[index];
++
++            if (localTime >= s.EndTime)
++                return s.EndValue;
++
++            if (localTime <= s.StartTime || s.StartValue == s.EndValue)
++                return s.StartValue;
++
++            double progress = (localTime - s.StartTime) * s.InvDuration;
++            double eased = s.Easing == Easing.None ? progress : Interpolation.ApplyEasing(s.Easing, progress);
++            return (float)(s.StartValue + eased * ((double)s.EndValue - s.StartValue));
++        }
++
++        /// <summary>
++        /// Evaluates a uniform scale track. <see cref="Drawable.Scale"/> transforms interpolate a <see cref="Vector2"/> in single precision,
++        /// so an eased scale reaches exactly zero, and hides the sprite, earlier than a double precision evaluation would.
++        /// </summary>
++        [MethodImpl(MethodImplOptions.AggressiveInlining)]
++        public static float EvaluateScale(StoryboardTimeline timeline, int trackIndex, float initialValue, double time)
++        {
++            FloatSegment[] segments = timeline.FloatSegments;
++            if (!tryFindActiveSegment(segments, timeline.LoopSpans, in timeline.Tracks[trackIndex], time, out int index, out double localTime))
++                return initialValue;
++
++            ref readonly FloatSegment s = ref segments[index];
++
++            if (localTime >= s.EndTime)
++                return s.EndValue;
++
++            // Match Interpolation.ValueAt for Vector2.
++            float current = (float)(localTime - s.StartTime);
++            float duration = (float)(s.EndTime - s.StartTime);
++
++            if (current == 0 || duration == 0)
++                return s.StartValue;
++
++            float t = (float)(s.Easing == Easing.None ? current / duration : Interpolation.ApplyEasing(s.Easing, current / duration));
++            return s.StartValue + t * (s.EndValue - s.StartValue);
++        }
++
++        public static Vector2 EvaluateVector2(StoryboardTimeline timeline, int trackIndex, Vector2 initialValue, double time)
++        {
++            Vector2Segment[] segments = timeline.Vector2Segments;
++            if (!tryFindActiveSegment(segments, timeline.LoopSpans, in timeline.Tracks[trackIndex], time, out int index, out double localTime))
++                return initialValue;
++
++            ref readonly Vector2Segment s = ref segments[index];
++
++            if (localTime >= s.EndTime)
++                return s.EndValue;
++
++            if (localTime <= s.StartTime || s.StartValue == s.EndValue)
++                return s.StartValue;
++
++            return Interpolation.ValueAt(localTime, s.StartValue, s.EndValue, s.StartTime, s.EndTime, s.Easing);
++        }
++
++        /// <summary>
++        /// Evaluates an animated colour track tinted by a single parent colour.
++        /// Returns <paramref name="initialColour"/>, which the caller has already tinted, before the first colour command.
++        /// </summary>
++        public static Color4 EvaluateColour(
++            StoryboardTimeline timeline, int trackIndex, Color4 initialColour,
++            Color4 parentSrgb, Color4 parentLinearRgb, bool parentIsWhite, double time)
++        {
++            ColourSegment[] segments = timeline.ColourSegments;
++            if (!tryFindActiveSegment(segments, timeline.LoopSpans, in timeline.Tracks[trackIndex], time, out int index, out double localTime))
++                return initialColour;
++
++            ref readonly ColourSegment s = ref segments[index];
++
++            if (localTime >= s.EndTime)
++                return Tint(s.EndSrgb, s.EndLinear, parentSrgb, parentLinearRgb, parentIsWhite);
++
++            if (localTime <= s.StartTime || s.StartSrgb == s.EndSrgb)
++                return Tint(s.StartSrgb, s.StartLinear, parentSrgb, parentLinearRgb, parentIsWhite);
++
++            // Interpolation.ValueAt blends sRGB colours in linear space.
++            double progress = (localTime - s.StartTime) * s.InvDuration;
++            float t = Math.Clamp((float)(s.Easing == Easing.None ? progress : Interpolation.ApplyEasing(s.Easing, progress)), 0f, 1f);
++            var linear = new Color4(
++                s.StartLinear.R + t * (s.EndLinear.R - s.StartLinear.R),
++                s.StartLinear.G + t * (s.EndLinear.G - s.StartLinear.G),
++                s.StartLinear.B + t * (s.EndLinear.B - s.StartLinear.B),
++                s.StartLinear.A + t * (s.EndLinear.A - s.StartLinear.A));
++
++            return parentIsWhite ? linear.ToSRGB() : multiplyLinear(linear, parentLinearRgb);
++        }
++
++        /// <summary>
++        /// Multiplies a colour by the RGB of a single parent colour like <see cref="osu.Framework.Graphics.Colour.SRGBColour"/> multiplication.
++        /// The caller applies the parent alpha.
++        /// </summary>
++        public static Color4 Tint(Color4 srgb, Color4 linear, Color4 parentSrgb, Color4 parentLinearRgb, bool parentIsWhite)
++        {
++            if (parentIsWhite)
++                return srgb;
++
++            if (srgb.R == 1f && srgb.G == 1f && srgb.B == 1f)
++                return new Color4(parentSrgb.R, parentSrgb.G, parentSrgb.B, srgb.A);
++
++            return multiplyLinear(linear, parentLinearRgb);
++        }
++
++        private static Color4 multiplyLinear(Color4 linear, Color4 parentLinearRgb)
++            => new Color4(linear.R * parentLinearRgb.R, linear.G * parentLinearRgb.G, linear.B * parentLinearRgb.B, linear.A).ToSRGB();
++
++        [MethodImpl(MethodImplOptions.AggressiveInlining)]
++        public static int EvaluateStep(StoryboardTimeline timeline, int trackIndex, int initialValue, double time)
++        {
++            StepSegment[] segments = timeline.StepSegments;
++            return tryFindActiveSegment(segments, timeline.LoopSpans, in timeline.Tracks[trackIndex], time, out int index, out _)
++                ? segments[index].Value
++                : initialValue;
++        }
++
++        /// <summary>
++        /// Finds the segment whose transform is applied last at <paramref name="time"/>: the latest-starting plain or looped segment,
++        /// with ties going to the later command like <see cref="osu.Framework.Graphics.Transforms.Transform"/> ID order.
++        /// <paramref name="localTime"/> is <paramref name="time"/> shifted back into the winning segment's first loop iteration.
++        /// </summary>
++        [MethodImpl(MethodImplOptions.AggressiveInlining)]
++        private static bool tryFindActiveSegment<TSegment>(TSegment[] segments, LoopSpan[] loops, in TrackHeader track, double time, out int index, out double localTime)
++            where TSegment : struct, ISegment
++        {
++            index = findLastAtOrBefore(segments, track.PlainStart, track.PlainCount, time);
++            localTime = time;
++
++            if (track.LoopCount == 0)
++                return index >= 0;
++
++            double bestStart = double.NegativeInfinity;
++            int bestOrder = int.MinValue;
++
++            if (index >= 0)
++            {
++                bestStart = segments[index].StartTime;
++                bestOrder = segments[index].Order;
++            }
++
++            int loopEnd = track.LoopStart + track.LoopCount;
++
++            for (int l = track.LoopStart; l < loopEnd; l++)
++            {
++                ref readonly LoopSpan loop = ref loops[l];
++                if (time < loop.FirstSegmentStartTime)
++                    continue;
++
++                double shift = computeLoopIteration(time, in loop) * loop.Period;
++                int candidate = findLastAtOrBefore(segments, loop.FirstSegmentIndex, loop.SegmentCount, time - shift);
++                if (candidate < 0)
++                    continue;
++
++                double start = segments[candidate].StartTime + shift;
++                int order = segments[candidate].Order;
++
++                if (start > bestStart || (start == bestStart && order > bestOrder))
++                {
++                    index = candidate;
++                    bestStart = start;
++                    bestOrder = order;
++                    localTime = time - shift;
++                }
++            }
++
++            return index >= 0;
++        }
++
++        [MethodImpl(MethodImplOptions.AggressiveInlining)]
++        private static int findLastAtOrBefore<TSegment>(TSegment[] segments, int start, int count, double time)
++            where TSegment : struct, ISegment
++        {
++            int end = start + count;
++
++            // Most tracks are short enough that a forward scan beats a binary search.
++            if (count <= 8)
++            {
++                int found = -1;
++                for (int i = start; i < end && segments[i].StartTime <= time; i++)
++                    found = i;
++
++                return found;
++            }
++
++            int lo = start;
++            int hi = end - 1;
++            int result = -1;
++
++            while (lo <= hi)
++            {
++                int mid = lo + ((hi - lo) >> 1);
++
++                if (segments[mid].StartTime <= time)
++                {
++                    result = mid;
++                    lo = mid + 1;
++                }
++                else
++                    hi = mid - 1;
++            }
++
++            return result;
++        }
++    }
++}
+-- 
+2.56.1
+
