@@ -58,7 +58,7 @@ This downloads osu! and osu-framework at the commits the patches are based on, a
 
 The performance work is by [shavitush](https://github.com/shavitush). As the original project states, those patches were AI-assisted. The iPad port is AI-assisted too.
 
-Please report iPad problems [here](https://github.com/Afterlight0338/lazer-but-fast/issues), not to shavitush or ppy.
+Please do not report problems with this build to shavitush or ppy.
 
 ## Licence and trademark
 
