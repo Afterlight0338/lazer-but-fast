@@ -13,13 +13,19 @@ on:
         type: boolean
         default: true
 
+      xcode:
+        description: Xcode 26 uses the common macOS runners, 27 matches ppy/osu's CI but queues longer
+        type: choice
+        options: ['26', '27']
+        default: '26'
+
 permissions:
   contents: read
 
 jobs:
   build:
     name: Build (${{ inputs.variant }}${{ !inputs.llvm && ', no LLVM' || '' }})
-    runs-on: xcode-27
+    runs-on: ${{ inputs.xcode == '27' && 'xcode-27' || 'macos-26' }}
     timeout-minutes: 90
     env:
       DOTNET_CLI_TELEMETRY_OPTOUT: 1
@@ -34,13 +40,20 @@ jobs:
       - name: Prepare sources
         run: mobile/prepare.sh "$RUNNER_TEMP/src" ${{ inputs.variant }}
 
-      # Same Xcode and workload pairing as ppy/osu's CI. Runs inside osu/ so its global.json picks the .NET 10 SDK.
+      # The iOS workload only accepts the Xcode it was made for. Runs inside osu/ so its global.json picks the SDK.
       - name: Install iOS workload
         working-directory: ${{ runner.temp }}/src/osu
         run: |
-          sudo xcode-select -s /Applications/Xcode_27.0.app/Contents/Developer
+          if [ "${{ inputs.xcode }}" = 27 ]; then
+            sudo xcode-select -s /Applications/Xcode_27.0.app/Contents/Developer
+            workload=10.0.402
+          else
+            sudo xcode-select -s /Applications/Xcode_26.5.app/Contents/Developer
+            workload=10.0.110.1
+            sed -i '' 's/"latestFeature"/"latestPatch"/' global.json
+          fi
           dotnet --version
-          dotnet workload install ios --version 10.0.402
+          dotnet workload install ios --version "$workload"
 
       # The native compile is silent at normal verbosity, so filter a detailed log down to its progress.
       - name: Build
