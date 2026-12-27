@@ -48,7 +48,7 @@ jobs:
             sudo xcode-select -s /Applications/Xcode_27.0.app/Contents/Developer
             workload=10.0.402
           else
-            sudo xcode-select -s /Applications/Xcode_26.5.app/Contents/Developer
+            sudo xcode-select -s /Applications/Xcode_26.6.app/Contents/Developer
             workload=10.0.110.1
             sed -i '' 's/"latestFeature"/"latestPatch"/' global.json
           fi
