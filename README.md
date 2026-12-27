@@ -24,9 +24,21 @@ The benchmarks published by the original project were measured on desktop, so do
 
 Every patch is described in the [original README](https://github.com/shavitush/lazer-but-fast#patches).
 
+## Test device
+
+| | |
+| --- | --- |
+| Model | iPad Pro 10.5-inch, 2017 (`iPad7,4`) |
+| Chip | Apple A10X Fusion |
+| Memory | 4 GB |
+| Display | 2224 x 1668, up to 120 Hz |
+| System | iPadOS 17.7.11, not jailbroken |
+
+This is the only iPad planned for testing right now. Results will be added here once the first build runs on it.
+
 ## Requirements
 
-- iPadOS 15 or later. The test device is an iPad Pro 10.5 on iPadOS 17.7.
+- iPadOS 15 or later.
 - A way to sideload apps, such as [iloader](https://github.com/nab138/iloader) or [SideStore](https://github.com/SideStore/SideStore). No jailbreak needed.
 
 Apps signed with a free Apple ID stop opening after 7 days until you refresh them. Deleting the app also deletes its maps, skins and scores.
