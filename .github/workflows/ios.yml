@@ -1,0 +1,67 @@
+name: iOS
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths: ['patches/**', 'mobile/**', '.github/workflows/ios.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build (${{ matrix.variant }})
+    runs-on: xcode-27
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [baseline, patched]
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: 1
+      DOTNET_NOLOGO: 1
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: "10.0.x"
+
+      # Same Xcode and workload pairing as ppy/osu's CI.
+      - name: Install iOS workload
+        run: |
+          sudo xcode-select -s /Applications/Xcode_27.0.app/Contents/Developer
+          dotnet workload install ios --version 10.0.402
+
+      - name: Prepare sources
+        run: mobile/prepare.sh "$RUNNER_TEMP/src" ${{ matrix.variant }}
+
+      - name: Build
+        working-directory: ${{ runner.temp }}/src/osu
+        run: >
+          dotnet build osu.iOS -c Release -r ios-arm64
+          -p:Version=2026.1223.1-lazer
+          -p:EnableCodeSigning=false
+          -p:GenerateDocumentationFile=false
+
+      - name: Package unsigned IPA
+        run: |
+          app="$(find "$RUNNER_TEMP/src/osu/osu.iOS/bin/Release" -maxdepth 4 -name '*.app' -type d | head -1)"
+          test -n "$app"
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          cp -R "$app" "$RUNNER_TEMP/ipa/Payload/"
+          cd "$RUNNER_TEMP/ipa"
+          zip -qry "$GITHUB_WORKSPACE/lazer-but-fast-ios-${{ matrix.variant }}.ipa" Payload
+          ls -la "$GITHUB_WORKSPACE"/*.ipa
+          /usr/libexec/PlistBuddy -c Print "$RUNNER_TEMP/ipa/Payload/"*.app/Info.plist | head -60
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lazer-but-fast-ios-${{ matrix.variant }}
+          path: lazer-but-fast-ios-${{ matrix.variant }}.ipa
+          compression-level: 0
