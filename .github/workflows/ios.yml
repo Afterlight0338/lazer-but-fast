@@ -2,22 +2,25 @@ name: iOS
 
 on:
   workflow_dispatch:
-  push:
-    branches: [master]
-    paths: ['patches/**', 'mobile/**', '.github/workflows/ios.yml']
+    inputs:
+      variant:
+        description: Which source to build
+        type: choice
+        options: [patched, baseline]
+        default: patched
+      llvm:
+        description: Optimise with LLVM (slow build, faster game)
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Build (${{ matrix.variant }})
+    name: Build (${{ inputs.variant }}${{ !inputs.llvm && ', no LLVM' || '' }})
     runs-on: xcode-27
     timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        variant: [baseline, patched]
     env:
       DOTNET_CLI_TELEMETRY_OPTOUT: 1
       DOTNET_NOLOGO: 1
@@ -29,7 +32,7 @@ jobs:
           dotnet-version: "10.0.x"
 
       - name: Prepare sources
-        run: mobile/prepare.sh "$RUNNER_TEMP/src" ${{ matrix.variant }}
+        run: mobile/prepare.sh "$RUNNER_TEMP/src" ${{ inputs.variant }}
 
       # Same Xcode and workload pairing as ppy/osu's CI. Runs inside osu/ so its global.json picks the .NET 10 SDK.
       - name: Install iOS workload
@@ -39,13 +42,23 @@ jobs:
           dotnet --version
           dotnet workload install ios --version 10.0.402
 
+      # The native compile is silent at normal verbosity, so filter a detailed log down to its progress.
       - name: Build
         working-directory: ${{ runner.temp }}/src/osu
-        run: >
-          dotnet build osu.iOS -c Release -r ios-arm64
-          -p:Version=2026.1223.1-lazer
-          -p:EnableCodeSigning=false
-          -p:GenerateDocumentationFile=false
+        shell: bash
+        run: |
+          sysctl -n hw.ncpu hw.memsize
+          dotnet build osu.iOS -c Release -r ios-arm64 -v:d --tl:off \
+            -p:Version=2026.1223.1-lazer \
+            -p:EnableCodeSigning=false \
+            -p:MtouchUseLlvm=${{ inputs.llvm }} \
+            -p:GenerateDocumentationFile=false \
+            | tee "$RUNNER_TEMP/build.log" \
+            | grep --line-buffered -E 'Ahead-of-time|Stripping|Optimizing| error |: error|Build succeeded|Build FAILED|Time Elapsed| -> .*\.(dll|app)$'
+
+      - name: Keep the full log if the build failed
+        if: failure() || cancelled()
+        run: tail -400 "$RUNNER_TEMP/build.log"; vm_stat; ps aux | sort -nrk 3 | head -15
 
       - name: Package unsigned IPA
         run: |
@@ -54,12 +67,12 @@ jobs:
           mkdir -p "$RUNNER_TEMP/ipa/Payload"
           cp -R "$app" "$RUNNER_TEMP/ipa/Payload/"
           cd "$RUNNER_TEMP/ipa"
-          zip -qry "$GITHUB_WORKSPACE/lazer-but-fast-ios-${{ matrix.variant }}.ipa" Payload
+          zip -qry "$GITHUB_WORKSPACE/lazer-but-fast-ios-${{ inputs.variant }}.ipa" Payload
           ls -la "$GITHUB_WORKSPACE"/*.ipa
           /usr/libexec/PlistBuddy -c Print "$RUNNER_TEMP/ipa/Payload/"*.app/Info.plist | head -60
 
       - uses: actions/upload-artifact@v4
         with:
-          name: lazer-but-fast-ios-${{ matrix.variant }}
-          path: lazer-but-fast-ios-${{ matrix.variant }}.ipa
+          name: lazer-but-fast-ios-${{ inputs.variant }}
+          path: lazer-but-fast-ios-${{ inputs.variant }}.ipa
           compression-level: 0
