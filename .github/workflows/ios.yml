@@ -32,14 +32,16 @@ jobs:
         with:
           dotnet-version: "10.0.x"
 
-      # Same Xcode and workload pairing as ppy/osu's CI.
-      - name: Install iOS workload
-        run: |
-          sudo xcode-select -s /Applications/Xcode_27.0.app/Contents/Developer
-          dotnet workload install ios --version 10.0.402
-
       - name: Prepare sources
         run: mobile/prepare.sh "$RUNNER_TEMP/src" ${{ matrix.variant }}
+
+      # Same Xcode and workload pairing as ppy/osu's CI. Runs inside osu/ so its global.json picks the .NET 10 SDK.
+      - name: Install iOS workload
+        working-directory: ${{ runner.temp }}/src/osu
+        run: |
+          sudo xcode-select -s /Applications/Xcode_27.0.app/Contents/Developer
+          dotnet --version
+          dotnet workload install ios --version 10.0.402
 
       - name: Build
         working-directory: ${{ runner.temp }}/src/osu
